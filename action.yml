@@ -60,13 +60,21 @@ runs:
       with:
         python-version: '3.11'
 
+    - name: Hash Requirements
+      id: pip-hash
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        python -c "import hashlib, os, pathlib; print('hash=' + hashlib.sha256((pathlib.Path(os.environ['ACTION_PATH']) / 'requirements.txt').read_bytes()).hexdigest())" >> "$GITHUB_OUTPUT"
+
     - name: Cache Pip Dependencies
       uses: actions/cache@v4
       with:
         path: ~/.cache/pip
-        key: pip-tommi-${{ hashFiles(format('{0}/requirements.txt', github.action_path)) }}
+        key: pip-tommi-${{ runner.os }}-${{ steps.pip-hash.outputs.hash }}
         restore-keys: |
-          pip-tommi-
+          pip-tommi-${{ runner.os }}-
 
     - name: Install Dependencies
       shell: bash
