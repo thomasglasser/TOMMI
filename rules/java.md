@@ -38,6 +38,7 @@
 * **Generics**:
   * Avoid raw types. Use `<?>` or properly bounded wildcards when the exact type parameter is not constrained.
   * **Generic Shadowing & Type Checks**: Do NOT flag `instanceof` checks or type casts on generic type parameters inside static methods as redundant when the static method declares its own generic type parameter that shadows or differs from class-level generics.
+* **Varargs Batch Registration Overloads**: When an extensible collection, builder, or interest registry commonly accepts multiple handler/source registrations at initialization, ALWAYS provide a `@SafeVarargs` `final` varargs helper (e.g., `addSources(...)`) delegating to the single-entry `add*` method to keep setup call sites concise.
 * **Unnamed Variables & Lambda Parameters (`_`)**:
   * **Java 21 Incompatibility (e.g. Minecraft 1.21.x)**: Unnamed variables and patterns (`_`) are a preview feature in Java 21 (JEP 443) and are NOT enabled in standard Java 21 builds. Using `_` as a variable or lambda parameter causes compilation errors (`as of release 9, '_' is a keyword`).
   * **NEVER Suggest `_` in Java 21**: NEVER instruct authors to replace unused lambda parameters, exception variables, or method parameters with `_` in Java 21 / 1.21.x codebases.

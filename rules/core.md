@@ -7,7 +7,7 @@
 * **Java Naming Conventions**: Strictly follow standard Java conventions (camelCase methods/variables, PascalCase types).
 * **Constant Naming**: `public static final` (PSF) fields MUST use `CAPITAL_SNAKE_CASE`.
 * **Pluralization**: Be accurate with plurals (e.g., `miraculouses`, `options` instead of `option` for collections).
-* **Accessor Naming in Holder & Registry Types**: In registration, holder, and data wrapper objects, prefer naming accessors after the property itself (e.g., `id()`, `key()`, `registry()`, `entries()`, `namespace()`) omitting the `get` prefix, matching Java record and modern API conventions.
+* **Accessor Naming (Data Wrappers vs. Stateful Entities/Objects)**: In pure registration, holder, and data wrapper objects (`record`s, keys, holders), ALWAYS name accessors after the property itself (e.g., `id()`, `key()`, `registry()`, `entries()`, `namespace()`), omitting the `get` prefix. In mutable stateful entities, items, and controllers, ALWAYS use standard `get<Property>()` getters for owned subsystems and controls (e.g., `getHideControl()`, `getSummonControl()`, `getFlightTrail()`), NEVER bare verbs or nouns that collide with action methods.
 * **Inventory Slot Variable Naming**: In inventory slot systems and utilities, ALWAYS name variables and parameters referencing slots (such as `InventorySlot` or `BoundInventorySlot`) `slot`. NEVER use `target` or vague nouns for slot variables.
 
 ## 2. Layout & Structure
