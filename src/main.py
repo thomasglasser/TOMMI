@@ -316,7 +316,15 @@ def main():
         commenter.reply_to_comment(demand_msg)
     except Exception as e:
         error_str = str(e).lower()
-        if "503" in error_str or "high demand" in error_str or "unavailable" in error_str or "overloaded" in error_str:
+        if (
+            "503" in error_str
+            or "high demand" in error_str
+            or "unavailable" in error_str
+            or "overloaded" in error_str
+            or "deadline_exceeded" in error_str
+            or "deadline expired" in error_str
+            or ("504" in error_str and "generativelanguage" in error_str)
+        ):
             logger.warning(f"High demand error: {e}")
             demand_msg = "⏳ **T.O.M.M.I. is busy:** The AI model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again in a few moments."
             commenter.reply_to_comment(demand_msg)

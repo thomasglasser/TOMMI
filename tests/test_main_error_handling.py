@@ -456,6 +456,34 @@ class TestMainErrorHandling(unittest.TestCase):
         self.assertIn("src/File2.java", comment_text)
         mock_commenter.add_reaction.assert_any_call("rocket")
 
+    @patch("src.main.GitHubCommenter")
+    @patch("src.main.GitHubAuthManager")
+    @patch("src.main.TommiConfig.from_env")
+    @patch("src.main.TommiReviewer")
+    def test_main_handles_gemini_504_deadline_exceeded_as_high_demand(self, mock_reviewer_cls, mock_from_env, mock_auth_cls, mock_commenter_cls):
+        mock_config = MagicMock()
+        mock_config.event_name = "issue_comment"
+        mock_config.is_merged = False
+        mock_config.comment_body = "/tommi review"
+        mock_config.github_repository = "test/repo"
+        mock_config.pr_number = 1
+        mock_config.comment_id = 123
+        mock_from_env.return_value = mock_config
+
+        mock_commenter = MagicMock()
+        mock_commenter_cls.return_value = mock_commenter
+
+        mock_reviewer = MagicMock()
+        mock_reviewer.review_pr.side_effect = RuntimeError("504 DEADLINE_EXCEEDED. Deadline expired before operation could complete.")
+        mock_reviewer_cls.return_value = mock_reviewer
+
+        main()
+
+        mock_commenter.reply_to_comment.assert_called_once()
+        reply_msg = mock_commenter.reply_to_comment.call_args[0][0]
+        self.assertIn("high demand", reply_msg)
+        self.assertNotIn("GitHub Connection Error", reply_msg)
+
 
 if __name__ == "__main__":
     unittest.main()

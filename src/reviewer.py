@@ -74,7 +74,7 @@ class TommiReviewer:
         self.auth_token = auth_token or config.github_token
         self.client = genai.Client(
             api_key=config.get_key_for_operation("review"),
-            http_options=types.HttpOptions(timeout=120_000)
+            http_options=types.HttpOptions(timeout=90_000)
         )
         self.inspector = WorkspaceInspector(workspace_dir=workspace_dir)
         self.unreviewed_files: List[str] = []
@@ -593,6 +593,8 @@ class TommiReviewer:
         model_cooldowns: Dict[str, float],
         preferred_model: Optional[str],
         enable_tools: bool = False,
+        max_attempts_per_model: int = 2,
+        deadline: Optional[float] = None,
     ) -> Tuple[Optional[List[Dict[str, Any]]], Optional[str], bool, bool, Optional[Exception]]:
         batch_annotated_diff = format_annotated_diff(batch_diff)
         batch_info = (b_idx + 1, total_batches) if total_batches > 1 else None
@@ -619,11 +621,12 @@ class TommiReviewer:
                 available_models.remove(preferred_model)
                 available_models.insert(0, preferred_model)
 
-        # If all models are cooling down, wait for the earliest one if within 45s
+        # If all models are cooling down, wait for the earliest one if within 45s and time budget allows
         if not available_models and cooling_models:
             earliest_model = cooling_models[0]
             wait_sec = model_cooldowns[earliest_model] - now
-            if 0 < wait_sec <= 45:
+            remaining = (deadline - time.monotonic()) if deadline is not None else None
+            if 0 < wait_sec <= 45 and (remaining is None or remaining > wait_sec + 25):
                 logger.info(
                     f"All candidate models are on cooldown. Waiting {wait_sec:.1f}s for '{earliest_model}' to cool down..."
                 )
@@ -639,11 +642,18 @@ class TommiReviewer:
         last_error = None
 
         for i, model_name in enumerate(models_to_try):
+            if deadline is not None and (deadline - time.monotonic()) < 15:
+                logger.warning("Review time budget nearly exhausted; stopping model failover for current batch.")
+                break
+
             logger.info(f"Running Gemini review with model '{model_name}'...")
             model_succeeded = False
-            max_attempts = 2
+            max_attempts = max(1, max_attempts_per_model)
 
             for attempt in range(max_attempts):
+                if deadline is not None and (deadline - time.monotonic()) < 15:
+                    break
+
                 # Only use tools on attempt 0 if explicitly enabled; retry attempt always disables tools
                 use_tools = enable_tools if attempt == 0 else False
                 try:
@@ -656,7 +666,20 @@ class TommiReviewer:
                 except Exception as e:
                     error_str = str(e).lower()
                     last_error = e
-                    is_503 = "503" in error_str or "high demand" in error_str or "unavailable" in error_str or "overloaded" in error_str
+                    is_timeout = (
+                        "504" in error_str
+                        or "deadline_exceeded" in error_str
+                        or "deadline expired" in error_str
+                        or "timed out" in error_str
+                        or "timeout" in error_str
+                    )
+                    is_503 = (
+                        is_timeout
+                        or "503" in error_str
+                        or "high demand" in error_str
+                        or "unavailable" in error_str
+                        or "overloaded" in error_str
+                    )
                     is_429 = "429" in error_str or "quota" in error_str or "exhausted" in error_str or "resourceexhausted" in error_str or "rate limit" in error_str or "too many requests" in error_str
 
                     if is_503:
@@ -664,11 +687,29 @@ class TommiReviewer:
                     if is_429:
                         encountered_429 = True
 
-                    if is_503 or is_429:
+                    if is_timeout:
+                        model_cooldowns[model_name] = time.time() + 30
+                        if i < len(models_to_try) - 1:
+                            logger.warning(
+                                f"Model '{model_name}' timed out (504 / deadline exceeded): {e}. "
+                                f"Marking model on short cooldown and failing over immediately..."
+                            )
+                            break
+                        elif attempt < max_attempts - 1 and (deadline is None or (deadline - time.monotonic()) > 95):
+                            logger.warning(
+                                f"Model '{model_name}' timed out (504 / deadline exceeded): {e}. "
+                                f"Retrying once after brief pause..."
+                            )
+                            time.sleep(2)
+                            continue
+                        else:
+                            logger.warning(f"Model '{model_name}' timed out (504 / deadline exceeded): {e}")
+                            break
+                    elif is_503 or is_429:
                         retry_delay = extract_retry_delay(e)
                         if retry_delay is not None and retry_delay <= 15:
                             backoff_sec = retry_delay + 1
-                            if attempt < max_attempts - 1:
+                            if attempt < max_attempts - 1 and (deadline is None or (deadline - time.monotonic()) > backoff_sec + 20):
                                 logger.warning(
                                     f"Model '{model_name}' encountered {'high demand (503)' if is_503 else 'rate limit (429)'}: {e}. "
                                     f"Backing off for {backoff_sec:.1f}s before retrying..."
@@ -676,7 +717,7 @@ class TommiReviewer:
                                 time.sleep(backoff_sec)
                                 continue
                             else:
-                                model_cooldowns[model_name] = time.time() + 60
+                                model_cooldowns[model_name] = time.time() + max(backoff_sec, 15)
                                 logger.warning(f"Model '{model_name}' exhausted retries on {'503 high demand' if is_503 else '429 rate limit'}: {e}")
                                 break
                         elif retry_delay is not None and retry_delay > 15:
@@ -687,7 +728,7 @@ class TommiReviewer:
                             )
                             break
                         else:
-                            if attempt < max_attempts - 1:
+                            if attempt < max_attempts - 1 and (deadline is None or (deadline - time.monotonic()) > 25):
                                 backoff_sec = 5
                                 logger.warning(
                                     f"Model '{model_name}' encountered {'high demand (503)' if is_503 else 'rate limit (429)'}: {e}. "
@@ -701,7 +742,7 @@ class TommiReviewer:
                                 break
                     else:
                         logger.warning(f"Generation or JSON parsing failed with model '{model_name}': {e}")
-                        if attempt < max_attempts - 1:
+                        if attempt < max_attempts - 1 and (deadline is None or (deadline - time.monotonic()) > 20):
                             time.sleep(1)
                             continue
                         break
@@ -709,6 +750,8 @@ class TommiReviewer:
             if model_succeeded and batch_comments is not None:
                 break
             elif i < len(models_to_try) - 1:
+                if deadline is not None and (deadline - time.monotonic()) < 15:
+                    break
                 if encountered_429 or encountered_503:
                     time.sleep(1)
                 logger.info(f"Failing over to next candidate model '{models_to_try[i + 1]}'...")
@@ -758,10 +801,17 @@ class TommiReviewer:
         rules = load_all_rules(repo_workspace_dir=target_ws)
         candidate_models = resolve_candidate_models(self.client, self.config.model_name)
 
-        diff_batches = split_diff_into_batches(filtered_diff, max_files_per_batch=15, max_chars_per_batch=100_000)
+        diff_batches = split_diff_into_batches(filtered_diff, max_files_per_batch=10, max_chars_per_batch=50_000)
         logger.info(f"Loaded rules ({len(rules.base_rules)} base modules, {len(rules.local_rules)} local files).")
         if len(diff_batches) > 1:
             logger.info(f"Diff is large ({len(parsed_diff.files)} files, {len(filtered_diff)} chars). Split into {len(diff_batches)} review batches to maintain high attention and prevent quota exhaustion.")
+
+        max_review_seconds = getattr(self.config, "max_review_seconds", 660)
+        deadline = (
+            time.monotonic() + max_review_seconds
+            if isinstance(max_review_seconds, (int, float)) and max_review_seconds > 0
+            else None
+        )
 
         all_comments_data = []
         preferred_model = None
@@ -774,9 +824,20 @@ class TommiReviewer:
         failed_batches: List[Tuple[int, str, ParsedDiff]] = []
 
         consecutive_all_model_failures = 0
+        stopped_pass_1_on_budget = False
 
         # === PASS 1: Sequential review across all diff batches ===
         for b_idx, batch_diff in enumerate(diff_batches):
+            if b_idx > 0 and deadline is not None and (deadline - time.monotonic()) < 60:
+                logger.warning(
+                    "Approaching review time budget; stopping Pass 1 early to preserve partial review findings."
+                )
+                stopped_pass_1_on_budget = True
+                for rem_idx in range(b_idx, len(diff_batches)):
+                    rem_parsed = parse_unified_diff(diff_batches[rem_idx])
+                    self.unreviewed_files.extend(list(rem_parsed.files.keys()))
+                break
+
             if len(diff_batches) > 1:
                 logger.info(f"--- Reviewing PR diff batch {b_idx + 1}/{len(diff_batches)} ({len(batch_diff)} chars) ---")
 
@@ -793,6 +854,7 @@ class TommiReviewer:
                 model_cooldowns=model_cooldowns,
                 preferred_model=preferred_model,
                 enable_tools=enable_tools,
+                deadline=deadline,
             )
 
             if is_429:
@@ -844,70 +906,96 @@ class TommiReviewer:
                     break
 
             if b_idx < len(diff_batches) - 1:
+                if deadline is not None and (deadline - time.monotonic()) < 65:
+                    continue
                 time.sleep(3)
 
         # === PASS 2: Rerun any failed batches after cooldown ===
-        if failed_batches and successful_batches_count > 0 and consecutive_all_model_failures < 2:
-            logger.info(
-                f"Pass 1 completed with {len(failed_batches)} failed batch(es). "
-                f"Attempting second pass to achieve full review coverage..."
+        if failed_batches:
+            can_run_pass_2 = (
+                not stopped_pass_1_on_budget
+                and successful_batches_count > 0
+                and consecutive_all_model_failures < 2
+                and (deadline is None or (deadline - time.monotonic()) >= 120)
             )
-            # Check if any model cooldowns are active; wait if the earliest will expire within 30s
-            now = time.time()
-            cooling = [model_cooldowns[m] for m in candidate_models if model_cooldowns.get(m, 0) > now]
-            if cooling:
-                min_wait = min(cooling) - now
-                if 0 < min_wait <= 30:
-                    logger.info(f"Waiting {min_wait:.1f}s for candidate model cooldown to expire before retry pass...")
-                    time.sleep(min_wait + 1)
+            if not can_run_pass_2:
+                if successful_batches_count > 0:
+                    logger.info(
+                        f"Skipping Pass 2 for {len(failed_batches)} failed batch(es) due to time budget; preserving partial review findings."
+                    )
+                for _, _, f_parsed in failed_batches:
+                    self.unreviewed_files.extend(list(f_parsed.files.keys()))
+                failed_batches.clear()
+            else:
+                logger.info(
+                    f"Pass 1 completed with {len(failed_batches)} failed batch(es). "
+                    f"Attempting second pass to achieve full review coverage..."
+                )
+                # Check if any model cooldowns are active; wait if the earliest will expire within 30s
+                now = time.time()
+                cooling = [model_cooldowns[m] for m in candidate_models if model_cooldowns.get(m, 0) > now]
+                if cooling:
+                    min_wait = min(cooling) - now
+                    if 0 < min_wait <= 30 and (deadline is None or (deadline - time.monotonic()) > min_wait + 90):
+                        logger.info(f"Waiting {min_wait:.1f}s for candidate model cooldown to expire before retry pass...")
+                        time.sleep(min_wait + 1)
+                    else:
+                        time.sleep(3)
                 else:
                     time.sleep(3)
-            else:
-                time.sleep(3)
 
-            for p2_i, (b_idx, batch_diff, batch_parsed_diff) in enumerate(failed_batches):
-                logger.info(f"--- Retrying failed PR diff batch {b_idx + 1}/{len(diff_batches)} (Pass 2) ---")
-                comments, succ_model, is_429, is_503, err = self._review_batch(
-                    batch_diff=batch_diff,
-                    batch_parsed_diff=batch_parsed_diff,
-                    b_idx=b_idx,
-                    total_batches=len(diff_batches),
-                    pr_title=title,
-                    pr_body=description,
-                    rules=rules,
-                    candidate_models=candidate_models,
-                    model_cooldowns=model_cooldowns,
-                    preferred_model=preferred_model,
-                    enable_tools=False,
-                )
+                for p2_i, (b_idx, batch_diff, batch_parsed_diff) in enumerate(failed_batches):
+                    if deadline is not None and (deadline - time.monotonic()) < 75:
+                        logger.warning("Approaching review time budget during Pass 2; preserving partial review findings.")
+                        for _, _, rem_p in failed_batches[p2_i:]:
+                            self.unreviewed_files.extend(list(rem_p.files.keys()))
+                        break
 
-                if is_429:
-                    last_encountered_429 = True
-                if is_503:
-                    last_encountered_503 = True
-                if err:
-                    last_error = err
-
-                if comments is not None:
-                    successful_batches_count += 1
-                    preferred_model = succ_model
-                    all_comments_data.extend(comments)
-                    logger.info(f"Retry pass succeeded for batch {b_idx + 1}! Recovered {len(comments)} comment(s).")
-                else:
-                    batch_files = list(batch_parsed_diff.files.keys())
-                    logger.warning(
-                        f"Batch {b_idx + 1}/{len(diff_batches)} failed on retry pass ({len(batch_files)} files skipped: {batch_files})."
+                    logger.info(f"--- Retrying failed PR diff batch {b_idx + 1}/{len(diff_batches)} (Pass 2) ---")
+                    comments, succ_model, is_429, is_503, err = self._review_batch(
+                        batch_diff=batch_diff,
+                        batch_parsed_diff=batch_parsed_diff,
+                        b_idx=b_idx,
+                        total_batches=len(diff_batches),
+                        pr_title=title,
+                        pr_body=description,
+                        rules=rules,
+                        candidate_models=candidate_models,
+                        model_cooldowns=model_cooldowns,
+                        preferred_model=preferred_model,
+                        enable_tools=False,
+                        max_attempts_per_model=1,
+                        deadline=deadline,
                     )
-                    self.unreviewed_files.extend(batch_files)
 
-                    # Circuit Breaker on Pass 2: If a batch fails on retry pass across all candidate models,
-                    # mark remaining retry batches as unreviewed and break immediately to avoid repeated 30-50s cooldowns.
-                    for _, _, rem_p in failed_batches[p2_i + 1:]:
-                        self.unreviewed_files.extend(list(rem_p.files.keys()))
-                    logger.warning("Breaking out of Pass 2 early to prevent excessive timeouts on exhausted models.")
-                    break
+                    if is_429:
+                        last_encountered_429 = True
+                    if is_503:
+                        last_encountered_503 = True
+                    if err:
+                        last_error = err
 
-                time.sleep(2)
+                    if comments is not None:
+                        successful_batches_count += 1
+                        preferred_model = succ_model
+                        all_comments_data.extend(comments)
+                        logger.info(f"Retry pass succeeded for batch {b_idx + 1}! Recovered {len(comments)} comment(s).")
+                    else:
+                        batch_files = list(batch_parsed_diff.files.keys())
+                        logger.warning(
+                            f"Batch {b_idx + 1}/{len(diff_batches)} failed on retry pass ({len(batch_files)} files skipped: {batch_files})."
+                        )
+                        self.unreviewed_files.extend(batch_files)
+
+                        # Circuit Breaker on Pass 2: If a batch fails on retry pass across all candidate models,
+                        # mark remaining retry batches as unreviewed and break immediately to avoid repeated 30-50s cooldowns.
+                        for _, _, rem_p in failed_batches[p2_i + 1:]:
+                            self.unreviewed_files.extend(list(rem_p.files.keys()))
+                        logger.warning("Breaking out of Pass 2 early to prevent excessive timeouts on exhausted models.")
+                        break
+
+                    if p2_i < len(failed_batches) - 1:
+                        time.sleep(2)
 
         # Deduplicate unreviewed file paths while preserving order
         self.unreviewed_files = list(dict.fromkeys(self.unreviewed_files))
@@ -931,6 +1019,7 @@ class TommiReviewer:
             parsed_diff=parsed_diff,
             preferred_model=preferred_model,
             candidate_models=candidate_models,
+            deadline=deadline,
         )
         return verified_comments
 
@@ -947,11 +1036,16 @@ class TommiReviewer:
         formatted_rules = rules.format_for_prompt()
 
         full_files_context = []
+        total_context_chars = 0
+        max_context_chars = 45_000
         if parsed_diff and parsed_diff.files:
-            for file_path, lines_set in list(parsed_diff.files.items())[:15]:
-                content = self.inspector.get_hunk_context(file_path, changed_lines=list(lines_set), padding=100)
+            for file_path, lines_set in list(parsed_diff.files.items())[:10]:
+                content = self.inspector.get_hunk_context(file_path, changed_lines=list(lines_set), padding=50)
                 if not content.startswith("Error:"):
+                    if full_files_context and total_context_chars + len(content) > max_context_chars:
+                        continue
                     full_files_context.append(content)
+                    total_context_chars += len(content)
 
         full_files_section = ""
         if full_files_context:
@@ -1230,6 +1324,7 @@ Evaluate every file and changed line thoroughly across the entire diff. Prioriti
         parsed_diff: Optional[ParsedDiff],
         preferred_model: Optional[str] = None,
         candidate_models: Optional[List[str]] = None,
+        deadline: Optional[float] = None,
     ) -> List[Dict[str, Any]]:
         """
         Secondary final validation pass: The AI audits its own candidate review comments against
@@ -1240,6 +1335,10 @@ Evaluate every file and changed line thoroughly across the entire diff. Prioriti
             return []
 
         if not getattr(self.config, "enable_secondary_validation", True):
+            return candidate_comments
+
+        if deadline is not None and (deadline - time.monotonic()) < 30:
+            logger.warning("Review time budget nearly exhausted; skipping secondary verification pass to preserve candidate comments.")
             return candidate_comments
 
         logger.info(f"Running secondary final verification pass on {len(candidate_comments)} candidate comment(s)...")
@@ -1314,8 +1413,15 @@ Return ONLY a strict JSON array of objects, starting with '[' and ending with ']
 
         raw_verdicts = None
         for model in models_to_try:
-            max_attempts = 2
+            if deadline is not None and (deadline - time.monotonic()) < 25:
+                logger.warning("Review time budget nearly exhausted; stopping secondary verification attempts.")
+                break
+
+            max_attempts = 1 if (deadline is not None and (deadline - time.monotonic()) < 120) else 2
             for attempt in range(max_attempts):
+                if deadline is not None and (deadline - time.monotonic()) < 20:
+                    break
+
                 try:
                     raw_json = self._execute_review_generation(model, audit_prompt, enable_tools=False)
                     raw_verdicts = self._parse_and_repair_json(raw_json)
@@ -1323,6 +1429,17 @@ Return ONLY a strict JSON array of objects, starting with '[' and ending with ']
                         break
                 except Exception as e:
                     error_str = str(e).lower()
+                    is_timeout = (
+                        "504" in error_str
+                        or "deadline_exceeded" in error_str
+                        or "deadline expired" in error_str
+                        or "timed out" in error_str
+                        or "timeout" in error_str
+                    )
+                    if is_timeout:
+                        logger.warning(f"Secondary verification pass timed out with model '{model}': {e}")
+                        break
+
                     is_transient = (
                         "503" in error_str
                         or "high demand" in error_str
@@ -1336,6 +1453,9 @@ Return ONLY a strict JSON array of objects, starting with '[' and ending with ']
                     if is_transient and attempt < max_attempts - 1:
                         retry_delay = extract_retry_delay(e)
                         backoff = (retry_delay + 1) if (retry_delay is not None and retry_delay <= 15) else 5.0
+                        if deadline is not None and (deadline - time.monotonic()) < backoff + 20:
+                            logger.warning(f"Insufficient time budget for secondary verification backoff on '{model}'; failing over.")
+                            break
                         logger.warning(
                             f"Secondary verification pass on '{model}' encountered transient demand/rate limit: {e}. "
                             f"Backing off for {backoff:.1f}s before retrying..."

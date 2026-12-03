@@ -1899,3 +1899,109 @@ class TestFetchPrDiffFallback(unittest.TestCase):
         parsed = reviewer._parse_and_repair_json(raw_json)
         self.assertEqual(len(parsed), 1)
         self.assertTrue(parsed[0]["body"].endswith("\n```"))
+
+    @patch("src.reviewer.time.sleep")
+    @patch("src.reviewer.requests.get")
+    def test_review_pr_fast_failover_on_504_timeout(self, mock_requests_get, mock_sleep):
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.text = "diff --git a/src/Test.java b/src/Test.java\n@@ -1,1 +1,2 @@\n+int x = 1;\n"
+        mock_requests_get.return_value = mock_resp
+
+        config = TommiConfig(
+            github_token="ghp_fake",
+            gemini_api_key="fake_key",
+            github_repository="test/repo",
+            pr_number=1,
+            model_name="auto",
+            enable_secondary_validation=False,
+        )
+
+        with patch("src.reviewer.genai.Client") as mock_client_cls, \
+             patch("src.reviewer.resolve_candidate_models", return_value=["gemini-4-hydrogen", "gemini-3.8-flash"]):
+            mock_client = MagicMock()
+            mock_client_cls.return_value = mock_client
+
+            timeout_err = Exception("504 DEADLINE_EXCEEDED: Deadline expired before operation could complete.")
+            success_resp = MagicMock()
+            success_resp.text = json.dumps([{"path": "src/Test.java", "line": 1, "body": "Recovered", "severity": "WARNING"}])
+            mock_client.models.generate_content.side_effect = [timeout_err, success_resp]
+
+            reviewer = TommiReviewer(config)
+            comments = reviewer.review_pr("Test PR", "Desc", "https://api.github.com/repos/test/repo/pulls/1")
+
+            self.assertEqual(len(comments), 1)
+            self.assertEqual(comments[0]["body"], "Recovered")
+            # Model 1 timed out once and failed over immediately to Model 2
+            self.assertEqual(mock_client.models.generate_content.call_count, 2)
+
+    @patch("src.reviewer.time.sleep")
+    @patch("src.reviewer.requests.get")
+    def test_review_pr_all_504_timeout_on_batch_1_raises_high_demand(self, mock_requests_get, mock_sleep):
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.text = "diff --git a/src/Test.java b/src/Test.java\n@@ -1,1 +1,2 @@\n+int x = 1;\n"
+        mock_requests_get.return_value = mock_resp
+
+        config = TommiConfig(
+            github_token="ghp_fake",
+            gemini_api_key="fake_key",
+            github_repository="test/repo",
+            pr_number=1,
+            model_name="auto",
+        )
+
+        with patch("src.reviewer.genai.Client") as mock_client_cls, \
+             patch("src.reviewer.resolve_candidate_models", return_value=["gemini-4-hydrogen", "gemini-3.8-flash"]):
+            mock_client = MagicMock()
+            mock_client_cls.return_value = mock_client
+            mock_client.models.generate_content.side_effect = Exception(
+                "504 DEADLINE_EXCEEDED: Deadline expired before operation could complete."
+            )
+
+            reviewer = TommiReviewer(config)
+            with self.assertRaises(HighDemandException):
+                reviewer.review_pr("Test PR", "Desc", "https://api.github.com/repos/test/repo/pulls/1")
+
+    @patch("src.reviewer.time.sleep")
+    @patch("src.reviewer.time.monotonic")
+    def test_review_diff_wall_clock_budget_skips_pass_2_and_preserves_partial(self, mock_monotonic, mock_sleep):
+        config = TommiConfig(
+            github_token="ghp_fake",
+            gemini_api_key="fake_key",
+            github_repository="test/repo",
+            pr_number=1,
+            model_name="auto",
+            max_review_seconds=660,
+            enable_secondary_validation=True,
+        )
+
+        with patch("src.reviewer.split_diff_into_batches") as mock_split, \
+             patch("src.reviewer.genai.Client") as mock_client_cls, \
+             patch("src.reviewer.resolve_candidate_models", return_value=["gemini-4-hydrogen"]):
+            mock_split.return_value = [
+                "diff --git a/src/File1.java b/src/File1.java\n--- a/src/File1.java\n+++ b/src/File1.java\n@@ -1,2 +1,3 @@\n public class File1 {\n+    int a = 1;\n }\n",
+                "diff --git a/src/File2.java b/src/File2.java\n--- a/src/File2.java\n+++ b/src/File2.java\n@@ -1,2 +1,3 @@\n public class File2 {\n+    int b = 2;\n }\n",
+                "diff --git a/src/File3.java b/src/File3.java\n--- a/src/File3.java\n+++ b/src/File3.java\n@@ -1,2 +1,3 @@\n public class File3 {\n+    int c = 3;\n }\n",
+            ]
+
+            mock_client = MagicMock()
+            mock_client_cls.return_value = mock_client
+
+            # Start at t=0.0 (deadline=660.0); once 2 generate_content calls happen, jump to t=645.0 (15s left)
+            mock_monotonic.side_effect = lambda: 645.0 if mock_client.models.generate_content.call_count >= 2 else 0.0
+
+            resp1 = MagicMock()
+            resp1.text = json.dumps([{"path": "src/File1.java", "line": 2, "body": "Issue 1", "severity": "WARNING"}])
+            timeout_err = Exception("504 DEADLINE_EXCEEDED: Deadline expired before operation could complete.")
+            mock_client.models.generate_content.side_effect = [resp1, timeout_err]
+
+            reviewer = TommiReviewer(config)
+            comments = reviewer.review_diff("dummy")
+
+            self.assertEqual(len(comments), 1)
+            self.assertEqual(comments[0]["path"], "src/File1.java")
+            self.assertIn("src/File2.java", reviewer.unreviewed_files)
+            self.assertIn("src/File3.java", reviewer.unreviewed_files)
+            # Only Batch 1 + Batch 2 attempt 0 were called; Batch 3, Pass 2, and verification were skipped
+            self.assertEqual(mock_client.models.generate_content.call_count, 2)
