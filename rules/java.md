@@ -24,6 +24,7 @@
   * **Javadoc Scope**: Javadocs are NOT required on private members, private helper methods, or private inner classes/records. Do NOT suggest adding Javadocs to private members.
   * Class Javadocs are expected on APIs and core abstractions, but implementation details (`impl`) do not need them unless necessary.
   * Place separate sentences on separate lines within Javadocs.
+  * **Single-Sentence Javadocs**: Do NOT flag single-sentence Javadocs (including `@return` tags or descriptions containing commas/clauses) as having multiple sentences, and NEVER suggest expanding a single-sentence `/** ... */` Javadoc into a multi-line block.
   * Place Javadocs on the methods/classes themselves, not on registry entries.
   * ALWAYS adhere to standard American English spelling and grammar in Javadocs, comments, and parameter descriptions.
 * **Optional Usage**:
@@ -46,5 +47,6 @@
 * **Ad-Hoc Tuple Elimination**: NEVER return or pass primitive or raw object arrays (e.g., `float[] {h, s, v}`, `int[] {dx, dy, dz}`) as ad-hoc tuples for multi-value returns, color conversions, or relative coordinate offsets. ALWAYS declare a descriptive local/nested `record` (e.g., `record Hsv(float hue, float saturation, float brightness)`) or use standard geometric types (e.g., `Vec3i`) with named accessors to maintain strict type safety and readability.
 * **Transient Serialization Avoidance**: NEVER use the Java `transient` keyword to mark runtime-only fields or caches. Java serialization is legacy and unused in modern codebases. Rely strictly on explicit serialization frameworks (e.g., NBT, JSON codecs) and simply omit runtime fields from those methods.
 * **Primitive FastUtil Maps**: When caching indices or mapping objects to primitives (e.g., `Integer`, `Double`), NEVER use boxed standard Java collections (e.g., `HashMap<T, Integer>`). ALWAYS use FastUtil's primitive-backed maps (e.g., `Object2IntOpenHashMap`) and configure `defaultReturnValue(...)` to eliminate object boxing overhead and null pointer checks.
-* **Pattern Matching Switches & Guards**: ALWAYS prefer Java 21 pattern-matching `switch` statements and expressions with `when` guards (`switch (obj) { case TypeA a when a.isValid() -> ...; case TypeB b -> ...; default -> ...; }`) over cascading `if (obj instanceof TypeA)` chains for polymorphic dispatch and capability queries.
+* **Pattern Matching Switches & Guards**: ALWAYS prefer Java 21 pattern-matching 
+`switch` statements and expressions with `when` guards (`switch (obj) { case TypeA a when a.isValid() -> ...; case TypeB b -> ...; default -> ...; }`) over cascading `if (obj instanceof TypeA)` chains for polymorphic dispatch and capability queries.
 * **Java 21 `Math.clamp`**: ALWAYS use Java 21's native `Math.clamp(val, min, max)` instead of nested `Math.min(Math.max(val, min), max)` when constraining numerical values within lower and upper bounds.
