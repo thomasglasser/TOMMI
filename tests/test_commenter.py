@@ -382,6 +382,100 @@ class TestGitHubCommenter(unittest.TestCase):
         self.assertEqual(self.mock_pr.create_review.call_count, 2)
         mock_sleep.assert_called_with(15)
 
+    @patch("src.commenter.time.monotonic")
+    def test_progress_comment_creates_with_reply_link_edits_and_reuses_final(self, mock_monotonic):
+        mock_monotonic.side_effect = [10.0, 20.0]
+
+        trigger_comment = MagicMock()
+        trigger_comment.html_url = "https://github.com/owner/repo/pull/87#issuecomment-999"
+        mock_issue = MagicMock()
+        mock_issue.get_comment.return_value = trigger_comment
+        self.mock_pr.as_issue.return_value = mock_issue
+
+        progress_comment = MagicMock()
+        self.mock_pr.create_issue_comment.return_value = progress_comment
+
+        commenter = GitHubCommenter(
+            github_client=self.mock_github,
+            repo_name="owner/repo",
+            pr_number=87,
+            comment_id=999,
+        )
+
+        commenter.update_review_progress({
+            "phase": "Pass 1",
+            "detail": "Batch 1/4 (5 files, 20,000 chars)",
+            "model": "gemini-4-hydrogen",
+            "progress_ratio": 0.0,
+            "elapsed_seconds": 1.0,
+            "eta_seconds": 80.0,
+        })
+
+        self.mock_pr.create_issue_comment.assert_called_once()
+        first_body = self.mock_pr.create_issue_comment.call_args[0][0]
+        self.assertIn("> Replying to [`/tommi review`](https://github.com/owner/repo/pull/87#issuecomment-999)", first_body)
+        self.assertIn("[░░░░░░░░░░] 0%", first_body)
+        self.assertIn("~1m 20s", first_body)
+
+        # Second update edits existing comment rather than creating a new one
+        commenter.update_review_progress({
+            "phase": "Pass 1",
+            "detail": "Batch 2/4 (5 files, 20,000 chars)",
+            "model": "gemini-4-hydrogen",
+            "progress_ratio": 0.25,
+            "elapsed_seconds": 18.0,
+            "eta_seconds": 54.0,
+        })
+        self.mock_pr.create_issue_comment.assert_called_once()
+        progress_comment.edit.assert_called_once()
+        second_body = progress_comment.edit.call_args[0][0]
+        self.assertIn("[██░░░░░░░░] 25%", second_body)
+        self.assertIn("~55s", second_body)
+
+        # Final issue comment reuses the same progress comment in place
+        commenter.post_issue_comment("✅ **T.O.M.M.I. Review**: Looks good!")
+        self.assertEqual(progress_comment.edit.call_count, 2)
+        final_body = progress_comment.edit.call_args[0][0]
+        self.assertIn("✅ **T.O.M.M.I. Review**: Looks good!", final_body)
+        self.assertIn("issuecomment-999", final_body)
+
+    @patch("src.commenter.time.monotonic")
+    def test_progress_comment_throttling_and_clear_progress(self, mock_monotonic):
+        mock_monotonic.side_effect = [10.0, 11.0, 12.0]
+        progress_comment = MagicMock()
+        self.mock_pr.create_issue_comment.return_value = progress_comment
+
+        self.commenter.update_review_progress({
+            "phase": "Pass 1",
+            "detail": "Batch 1/3",
+            "progress_ratio": 0.0,
+            "elapsed_seconds": 0.0,
+            "eta_seconds": 60.0,
+        })
+        # Within 4s and force=False -> throttled (no edit call)
+        self.commenter.update_review_progress({
+            "phase": "Pass 1",
+            "detail": "Batch 2/3",
+            "progress_ratio": 0.33,
+            "elapsed_seconds": 1.0,
+            "eta_seconds": 40.0,
+        })
+        progress_comment.edit.assert_not_called()
+
+        # With force=True -> bypasses throttle
+        self.commenter.update_review_progress({
+            "phase": "Final Verification",
+            "detail": "Auditing 2 candidate comment(s)",
+            "progress_ratio": 0.92,
+            "elapsed_seconds": 2.0,
+            "eta_seconds": 15.0,
+            "force": True,
+        })
+        progress_comment.edit.assert_called_once()
+
+        self.commenter.clear_progress()
+        progress_comment.delete.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

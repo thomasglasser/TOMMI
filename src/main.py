@@ -261,6 +261,7 @@ def main():
                 pr_body=pr.body or "",
                 pr_url=pr.url,
                 enable_tools=config.enable_tools,
+                progress_callback=commenter.update_review_progress,
             )
 
             unreviewed = getattr(reviewer, "unreviewed_files", [])
@@ -291,6 +292,7 @@ def main():
             else:
                 logger.info(f"Posting {len(comments)} review comments...")
                 commenter.post_review_comments(comments, summary_note=summary_note)
+                commenter.clear_progress()
                 commenter.add_reaction("rocket")
 
         elif cmd_type == "unrecognized":

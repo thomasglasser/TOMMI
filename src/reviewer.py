@@ -3,7 +3,7 @@ import logging
 import os
 import re
 import time
-from typing import List, Dict, Any, Optional, Tuple
+from typing import Callable, List, Dict, Any, Optional, Tuple
 import requests
 from google import genai
 from google.genai import types
@@ -595,6 +595,7 @@ class TommiReviewer:
         enable_tools: bool = False,
         max_attempts_per_model: int = 2,
         deadline: Optional[float] = None,
+        cooldown_callback: Optional[Callable[[str, float], None]] = None,
     ) -> Tuple[Optional[List[Dict[str, Any]]], Optional[str], bool, bool, Optional[Exception]]:
         batch_annotated_diff = format_annotated_diff(batch_diff)
         batch_info = (b_idx + 1, total_batches) if total_batches > 1 else None
@@ -630,6 +631,11 @@ class TommiReviewer:
                 logger.info(
                     f"All candidate models are on cooldown. Waiting {wait_sec:.1f}s for '{earliest_model}' to cool down..."
                 )
+                if cooldown_callback:
+                    try:
+                        cooldown_callback(earliest_model, wait_sec)
+                    except Exception:
+                        pass
                 time.sleep(wait_sec + 1)
                 available_models.append(earliest_model)
                 cooling_models = cooling_models[1:]
@@ -758,7 +764,41 @@ class TommiReviewer:
 
         return batch_comments, succeeded_model, encountered_429, encountered_503, last_error
 
-    def review_pr(self, pr_title: str, pr_body: str, pr_url: str, enable_tools: Optional[bool] = None) -> List[Dict[str, Any]]:
+    @staticmethod
+    def _emit_progress(
+        progress_callback: Optional[Callable[[Dict[str, Any]], None]],
+        *,
+        phase: str,
+        detail: str,
+        progress_ratio: float,
+        review_start: float,
+        eta_seconds: Optional[float] = None,
+        model: Optional[str] = None,
+        force: bool = False,
+    ) -> None:
+        if not progress_callback:
+            return
+        try:
+            progress_callback({
+                "phase": phase,
+                "detail": detail,
+                "model": model,
+                "progress_ratio": progress_ratio,
+                "elapsed_seconds": max(0.0, time.monotonic() - review_start),
+                "eta_seconds": eta_seconds,
+                "force": force,
+            })
+        except Exception as e:
+            logger.debug(f"Progress callback ignored error: {e}")
+
+    def review_pr(
+        self,
+        pr_title: str,
+        pr_body: str,
+        pr_url: str,
+        enable_tools: Optional[bool] = None,
+        progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> List[Dict[str, Any]]:
         """
         Executes code review analysis on the pull request with transient error retry,
         automatic diff batching for large PRs, model candidate failover, and a second retry pass for any failed batches.
@@ -773,6 +813,7 @@ class TommiReviewer:
             title=pr_title,
             description=pr_body,
             enable_tools=enable_tools,
+            progress_callback=progress_callback,
         )
 
     def review_diff(
@@ -782,6 +823,7 @@ class TommiReviewer:
         description: str = "",
         enable_tools: Optional[bool] = None,
         repo_workspace_dir: Optional[str] = None,
+        progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> List[Dict[str, Any]]:
         """
         Executes code review analysis on unified diff text with transient error retry,
@@ -806,12 +848,26 @@ class TommiReviewer:
         if len(diff_batches) > 1:
             logger.info(f"Diff is large ({len(parsed_diff.files)} files, {len(filtered_diff)} chars). Split into {len(diff_batches)} review batches to maintain high attention and prevent quota exhaustion.")
 
+        review_start = time.monotonic()
         max_review_seconds = getattr(self.config, "max_review_seconds", 660)
         deadline = (
-            time.monotonic() + max_review_seconds
+            review_start + max_review_seconds
             if isinstance(max_review_seconds, (int, float)) and max_review_seconds > 0
             else None
         )
+
+        report_progress = progress_callback if len(diff_batches) > 1 else None
+        batch_char_counts = [len(b) for b in diff_batches]
+        total_chars = max(1, sum(batch_char_counts))
+        processed_chars = 0
+        has_verification = bool(getattr(self.config, "enable_secondary_validation", True))
+        pass1_weight = 0.90 if has_verification else 1.0
+        verification_reserve = 20.0 if has_verification else 0.0
+
+        def _cap_eta(raw_eta: float) -> float:
+            if deadline is not None:
+                return min(raw_eta, max(0.0, deadline - time.monotonic()))
+            return raw_eta
 
         all_comments_data = []
         preferred_model = None
@@ -842,6 +898,37 @@ class TommiReviewer:
                 logger.info(f"--- Reviewing PR diff batch {b_idx + 1}/{len(diff_batches)} ({len(batch_diff)} chars) ---")
 
             batch_parsed_diff = parse_unified_diff(batch_diff)
+            elapsed_now = max(0.0, time.monotonic() - review_start)
+            remaining_chars = total_chars - processed_chars
+            if processed_chars > 0 and elapsed_now > 0:
+                est_eta = _cap_eta((elapsed_now / processed_chars) * remaining_chars + verification_reserve)
+            else:
+                est_eta = _cap_eta(max(15.0, total_chars / 2000.0) + verification_reserve)
+
+            active_model = preferred_model or (candidate_models[0] if candidate_models else None)
+            batch_ratio = (processed_chars / total_chars) * pass1_weight
+            self._emit_progress(
+                report_progress,
+                phase="Pass 1",
+                detail=f"Batch {b_idx + 1}/{len(diff_batches)} ({len(batch_parsed_diff.files)} files, {len(batch_diff):,} chars)",
+                progress_ratio=batch_ratio,
+                review_start=review_start,
+                eta_seconds=est_eta,
+                model=active_model,
+            )
+
+            def _on_cooldown(cool_model: str, wait_sec: float, *, _ratio: float = batch_ratio, _idx: int = b_idx) -> None:
+                self._emit_progress(
+                    report_progress,
+                    phase="Cooldown",
+                    detail=f"Waiting {wait_sec:.0f}s for `{cool_model}` before Batch {_idx + 1}/{len(diff_batches)}",
+                    progress_ratio=_ratio,
+                    review_start=review_start,
+                    eta_seconds=_cap_eta(est_eta + wait_sec),
+                    model=cool_model,
+                    force=True,
+                )
+
             comments, succ_model, is_429, is_503, err = self._review_batch(
                 batch_diff=batch_diff,
                 batch_parsed_diff=batch_parsed_diff,
@@ -855,7 +942,9 @@ class TommiReviewer:
                 preferred_model=preferred_model,
                 enable_tools=enable_tools,
                 deadline=deadline,
+                cooldown_callback=_on_cooldown if report_progress else None,
             )
+            processed_chars += batch_char_counts[b_idx]
 
             if is_429:
                 last_encountered_429 = True
@@ -952,6 +1041,20 @@ class TommiReviewer:
                         break
 
                     logger.info(f"--- Retrying failed PR diff batch {b_idx + 1}/{len(diff_batches)} (Pass 2) ---")
+                    elapsed_now = max(0.0, time.monotonic() - review_start)
+                    avg_batch_sec = elapsed_now / max(1, len(diff_batches))
+                    p2_eta = _cap_eta(avg_batch_sec * (len(failed_batches) - p2_i) + verification_reserve)
+                    p2_ratio = pass1_weight * (0.85 + 0.15 * (p2_i / max(1, len(failed_batches))))
+                    self._emit_progress(
+                        report_progress,
+                        phase="Pass 2",
+                        detail=f"Retrying Batch {b_idx + 1}/{len(diff_batches)} ({p2_i + 1}/{len(failed_batches)} failed)",
+                        progress_ratio=p2_ratio,
+                        review_start=review_start,
+                        eta_seconds=p2_eta,
+                        model=preferred_model or (candidate_models[0] if candidate_models else None),
+                        force=True,
+                    )
                     comments, succ_model, is_429, is_503, err = self._review_batch(
                         batch_diff=batch_diff,
                         batch_parsed_diff=batch_parsed_diff,
@@ -1011,6 +1114,18 @@ class TommiReviewer:
 
         # Validate, adjust line numbers, and sort by severity priority
         validated_comments = self._validate_comments(all_comments_data, parsed_diff)
+
+        if validated_comments and has_verification and (deadline is None or (deadline - time.monotonic()) >= 30):
+            self._emit_progress(
+                report_progress,
+                phase="Final Verification",
+                detail=f"Auditing {len(validated_comments)} candidate comment(s) against rules",
+                progress_ratio=0.92,
+                review_start=review_start,
+                eta_seconds=_cap_eta(20.0),
+                model=preferred_model or (candidate_models[0] if candidate_models else None),
+                force=True,
+            )
 
         # Secondary final verification pass: LLM audits each candidate comment against rules and code context before posting
         verified_comments = self._verify_candidate_comments(

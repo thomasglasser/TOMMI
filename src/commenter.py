@@ -1,6 +1,6 @@
 import logging
 import time
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 from github import Github, GithubException
 from github.PullRequest import PullRequest
 from github.Commit import Commit
@@ -24,6 +24,9 @@ class GitHubCommenter:
         self.max_inline_comments = max_inline_comments
         self.repo = self.g.get_repo(self.repo_name)
         self.pr: PullRequest = self.repo.get_pull(self.pr_number)
+        self._progress_comment: Any = None
+        self._last_progress_edit_time: float = 0.0
+        self._trigger_comment_link: Optional[str] = None
 
     @staticmethod
     def _normalize_comment_key(path: str, line: int, body: str) -> tuple:
@@ -220,7 +223,7 @@ class GitHubCommenter:
             )
 
         if not batch_comments:
-            self.pr.create_issue_comment(full_review_body)
+            self.post_issue_comment(full_review_body)
             logger.info(f"No inline comments posted to diff. Posted {len(unplaced_notes) + len(excess_notes)} note(s) as an issue comment.")
             return
 
@@ -324,11 +327,112 @@ class GitHubCommenter:
                 + "\n".join(excess_notes)
                 + "\n\n</details>"
             )
-        self.pr.create_issue_comment(fallback_body)
+        self.post_issue_comment(fallback_body)
         logger.info(f"Fallback review completed: {placed_count} inline comments posted, {len(fallback_unplaced) + len(excess_notes)} unplaced/excess.")
 
+    @staticmethod
+    def _build_progress_bar(ratio: float, width: int = 10) -> str:
+        clamped = max(0.0, min(1.0, float(ratio)))
+        filled = int(round(clamped * width))
+        return f"[{'█' * filled}{'░' * (width - filled)}] {int(round(clamped * 100))}%"
+
+    @staticmethod
+    def _format_duration(seconds: float, round_eta: bool = False) -> str:
+        secs = max(0, int(round(seconds)))
+        if round_eta and secs >= 15:
+            secs = ((secs + 2) // 5) * 5
+        if secs < 60:
+            return f"{secs}s"
+        mins, rem_secs = divmod(secs, 60)
+        return f"{mins}m {rem_secs}s" if rem_secs else f"{mins}m"
+
+    def _get_trigger_comment_link(self) -> Optional[str]:
+        """Resolves and caches the permalink to the triggering /tommi comment when available."""
+        if not self.comment_id:
+            return None
+        if self._trigger_comment_link is not None:
+            return self._trigger_comment_link or None
+        try:
+            comment = self.pr.as_issue().get_comment(self.comment_id)
+            url = getattr(comment, "html_url", None)
+            if isinstance(url, str) and url:
+                self._trigger_comment_link = url
+                return url
+        except Exception:
+            pass
+        self._trigger_comment_link = ""
+        return None
+
+    def _with_reply_header(self, body: str) -> str:
+        trigger_url = self._get_trigger_comment_link()
+        if trigger_url and trigger_url not in body:
+            return f"> Replying to [`/tommi review`]({trigger_url})\n\n{body}"
+        return body
+
+    def _format_progress_body(self, progress: Dict[str, Any]) -> str:
+        bar = self._build_progress_bar(progress.get("progress_ratio", 0.0))
+        phase = progress.get("phase", "Reviewing")
+        detail = progress.get("detail", "")
+        model = progress.get("model")
+        elapsed_seconds = progress.get("elapsed_seconds")
+        eta_seconds = progress.get("eta_seconds")
+
+        lines = [f"⏳ **T.O.M.M.I. Code Review in Progress** (`{bar}`)\n"]
+        step_text = f"{phase} — {detail}" if detail else phase
+        lines.append(f"- **Phase:** {step_text}")
+        if model:
+            lines.append(f"- **Model:** `{model}`")
+
+        timing_parts = []
+        if isinstance(elapsed_seconds, (int, float)):
+            timing_parts.append(f"**Elapsed:** `{self._format_duration(elapsed_seconds)}`")
+        if isinstance(eta_seconds, (int, float)):
+            eta_str = "<10s" if eta_seconds < 10 else f"~{self._format_duration(eta_seconds, round_eta=True)}"
+            timing_parts.append(f"**Est. remaining:** `{eta_str}`")
+        if timing_parts:
+            lines.append(f"- {' · '.join(timing_parts)}")
+
+        return self._with_reply_header("\n".join(lines))
+
+    def update_review_progress(self, progress: Dict[str, Any]) -> None:
+        """Creates or edits a single live progress comment on the PR without triggering extra pings."""
+        now = time.monotonic()
+        force = bool(progress.get("force", False))
+        if self._progress_comment is not None and not force and (now - self._last_progress_edit_time) < 4.0:
+            return
+
+        body = self._format_progress_body(progress)
+        try:
+            if self._progress_comment is None:
+                self._progress_comment = self.pr.create_issue_comment(body)
+                self._last_progress_edit_time = now
+            else:
+                self._progress_comment.edit(body)
+                self._last_progress_edit_time = now
+        except Exception as e:
+            logger.debug(f"Could not update PR review progress comment: {e}")
+
+    def clear_progress(self) -> None:
+        """Deletes the temporary live progress comment once final review output is posted."""
+        if self._progress_comment is None:
+            return
+        try:
+            self._progress_comment.delete()
+        except Exception as e:
+            logger.debug(f"Could not delete temporary progress comment: {e}")
+        finally:
+            self._progress_comment = None
+
     def post_issue_comment(self, body: str) -> None:
-        """Posts a general comment on the PR / Issue thread."""
+        """Posts a general comment on the PR / Issue thread, reusing the progress comment if active."""
+        if self._progress_comment is not None:
+            try:
+                self._progress_comment.edit(self._with_reply_header(body))
+                self._progress_comment = None
+                return
+            except Exception as e:
+                logger.warning(f"Failed to update progress comment with final message, creating new comment instead: {e}")
+                self._progress_comment = None
         try:
             self.pr.create_issue_comment(body)
         except Exception as e:
@@ -339,6 +443,7 @@ class GitHubCommenter:
         if self.comment_id:
             try:
                 self.pr.create_review_comment_reply(self.comment_id, body)
+                self.clear_progress()
                 logger.info(f"Replied in review comment thread #{self.comment_id}")
                 return
             except Exception:

@@ -2005,3 +2005,64 @@ class TestFetchPrDiffFallback(unittest.TestCase):
             self.assertIn("src/File3.java", reviewer.unreviewed_files)
             # Only Batch 1 + Batch 2 attempt 0 were called; Batch 3, Pass 2, and verification were skipped
             self.assertEqual(mock_client.models.generate_content.call_count, 2)
+
+    @patch("src.reviewer.time.sleep")
+    def test_review_diff_emits_progress_only_for_multi_batch(self, mock_sleep):
+        config = TommiConfig(
+            github_token="ghp_fake",
+            gemini_api_key="fake_key",
+            github_repository="test/repo",
+            pr_number=1,
+            model_name="auto",
+            enable_secondary_validation=True,
+        )
+
+        # 1. Single-batch diff should NOT emit progress comments
+        single_updates = []
+        with patch("src.reviewer.split_diff_into_batches") as mock_split, \
+             patch("src.reviewer.genai.Client") as mock_client_cls, \
+             patch("src.reviewer.resolve_candidate_models", return_value=["gemini-4-hydrogen"]):
+            mock_split.return_value = [
+                "diff --git a/src/File1.java b/src/File1.java\n--- a/src/File1.java\n+++ b/src/File1.java\n@@ -1,2 +1,3 @@\n public class File1 {\n+    int a = 1;\n }\n",
+            ]
+            mock_client = MagicMock()
+            mock_client_cls.return_value = mock_client
+            resp = MagicMock()
+            resp.text = "[]"
+            mock_client.models.generate_content.return_value = resp
+
+            reviewer = TommiReviewer(config)
+            reviewer.review_diff("dummy", progress_callback=single_updates.append)
+            self.assertEqual(single_updates, [])
+
+        # 2. Multi-batch diff emits Batch 1, Batch 2, and Final Verification progress updates
+        multi_updates = []
+        with patch("src.reviewer.split_diff_into_batches") as mock_split, \
+             patch("src.reviewer.genai.Client") as mock_client_cls, \
+             patch("src.reviewer.resolve_candidate_models", return_value=["gemini-4-hydrogen"]):
+            mock_split.return_value = [
+                "diff --git a/src/File1.java b/src/File1.java\n--- a/src/File1.java\n+++ b/src/File1.java\n@@ -1,2 +1,3 @@\n public class File1 {\n+    int a = 1;\n }\n",
+                "diff --git a/src/File2.java b/src/File2.java\n--- a/src/File2.java\n+++ b/src/File2.java\n@@ -1,2 +1,3 @@\n public class File2 {\n+    int b = 2;\n }\n",
+            ]
+            mock_client = MagicMock()
+            mock_client_cls.return_value = mock_client
+            resp1 = MagicMock()
+            resp1.text = json.dumps([{"path": "src/File1.java", "line": 2, "body": "Issue 1", "severity": "WARNING"}])
+            resp2 = MagicMock()
+            resp2.text = "[]"
+            verdict = MagicMock()
+            verdict.text = json.dumps([{"index": 0, "keep": True, "reason": "Valid"}])
+            mock_client.models.generate_content.side_effect = [resp1, resp2, verdict]
+
+            reviewer = TommiReviewer(config)
+            reviewer.review_diff("dummy", progress_callback=multi_updates.append)
+
+            self.assertEqual(len(multi_updates), 3)
+            self.assertEqual(multi_updates[0]["phase"], "Pass 1")
+            self.assertIn("Batch 1/2", multi_updates[0]["detail"])
+            self.assertEqual(multi_updates[0]["progress_ratio"], 0.0)
+            self.assertEqual(multi_updates[1]["phase"], "Pass 1")
+            self.assertIn("Batch 2/2", multi_updates[1]["detail"])
+            self.assertGreater(multi_updates[1]["progress_ratio"], 0.0)
+            self.assertEqual(multi_updates[2]["phase"], "Final Verification")
+            self.assertEqual(multi_updates[2]["progress_ratio"], 0.92)
