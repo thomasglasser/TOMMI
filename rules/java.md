@@ -47,3 +47,5 @@
 * **Primitive FastUtil Maps**: When caching indices or mapping objects to primitives (e.g., `Integer`, `Double`), NEVER use boxed standard Java collections (e.g., `HashMap<T, Integer>`). ALWAYS use FastUtil's primitive-backed maps (e.g., `Object2IntOpenHashMap`) and configure `defaultReturnValue(...)` to eliminate object boxing overhead and null pointer checks.
 * **Pattern Matching Switches & Guards**: ALWAYS prefer Java 21 pattern-matching `switch` statements and expressions with `when` guards (`switch (obj) { case TypeA a when a.isValid() -> ...; case TypeB b -> ...; default -> ...; }`) over cascading `if (obj instanceof TypeA)` chains for polymorphic dispatch and capability queries.
 * **Java 21 `Math.clamp`**: ALWAYS use Java 21's native `Math.clamp(val, min, max)` instead of nested `Math.min(Math.max(val, min), max)` when constraining numerical values within lower and upper bounds.
+* **Map Compute Updates**: Prefer `Map#compute` over separate `get` + `put` sequences when computing a replacement value from an existing entry.
+* **Redundant Identity Operands**: Omit identity arithmetic operands (`1 * x`, `x + 0`) in index and offset expressions.
