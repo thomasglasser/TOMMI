@@ -30,6 +30,7 @@ class TommiConfig:
     max_inline_comments: Optional[int] = None
     enable_secondary_validation: bool = True
     enable_tools: bool = False
+    max_review_seconds: int = 660
 
     def get_key_for_operation(self, operation: str) -> str:
         """Returns the dedicated API key for a specific operation, or falls back to gemini_api_key."""
@@ -149,6 +150,9 @@ class TommiConfig:
         enable_tools_str = os.environ.get("ENABLE_TOOLS", "false").strip().lower()
         enable_tools = enable_tools_str in ("true", "1", "yes")
 
+        max_review_seconds_str = os.environ.get("MAX_REVIEW_SECONDS", "").strip()
+        max_review_seconds = int(max_review_seconds_str) if max_review_seconds_str.isdigit() and int(max_review_seconds_str) > 0 else 660
+
         return cls(
             gemini_api_key=gemini_api_key,
             github_repository=github_repository,
@@ -174,6 +178,7 @@ class TommiConfig:
             max_inline_comments=max_inline_comments,
             enable_secondary_validation=enable_secondary_validation,
             enable_tools=enable_tools,
+            max_review_seconds=max_review_seconds,
         )
 
     @classmethod

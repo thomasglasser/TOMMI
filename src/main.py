@@ -261,6 +261,7 @@ def main():
                 pr_body=pr.body or "",
                 pr_url=pr.url,
                 enable_tools=config.enable_tools,
+                progress_callback=commenter.update_review_progress,
             )
 
             unreviewed = getattr(reviewer, "unreviewed_files", [])
@@ -291,6 +292,7 @@ def main():
             else:
                 logger.info(f"Posting {len(comments)} review comments...")
                 commenter.post_review_comments(comments, summary_note=summary_note)
+                commenter.clear_progress()
                 commenter.add_reaction("rocket")
 
         elif cmd_type == "unrecognized":
@@ -316,7 +318,15 @@ def main():
         commenter.reply_to_comment(demand_msg)
     except Exception as e:
         error_str = str(e).lower()
-        if "503" in error_str or "high demand" in error_str or "unavailable" in error_str or "overloaded" in error_str:
+        if (
+            "503" in error_str
+            or "high demand" in error_str
+            or "unavailable" in error_str
+            or "overloaded" in error_str
+            or "deadline_exceeded" in error_str
+            or "deadline expired" in error_str
+            or ("504" in error_str and "generativelanguage" in error_str)
+        ):
             logger.warning(f"High demand error: {e}")
             demand_msg = "⏳ **T.O.M.M.I. is busy:** The AI model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again in a few moments."
             commenter.reply_to_comment(demand_msg)
