@@ -27,6 +27,7 @@
   * **Single-Sentence Javadocs**: Do NOT flag single-sentence Javadocs (including `@return` tags or descriptions containing commas/clauses) as having multiple sentences, and NEVER suggest expanding a single-sentence `/** ... */` Javadoc into a multi-line block.
   * Place Javadocs on the methods/classes themselves, not on registry entries.
   * ALWAYS adhere to standard American English spelling and grammar in Javadocs, comments, and parameter descriptions.
+* **`@Nullable` Placement**: ALWAYS keep `@Nullable` on the same line as the type it annotates, after any modifiers (e.g., `public @Nullable Entity getOwner()`). In interfaces that is `@Nullable C resolve(ServerLevel level);`. The shared formatter enforces this; NEVER add modifiers (like `public` in interfaces) to work around formatting, fix the formatter instead.
 * **Optional Usage**:
   * **Optional Unwrapping Shadowing**: Do NOT flag local variables that shadow an `Optional` field or parameter when storing the unwrapped value (e.g., `HolderSet<Kamikotization> kamikotizations = this.kamikotizations.get();`); unwrapping an `Optional` into a local variable of the same name is acceptable.
   * **Optional.ifPresent Usage**: Do NOT flag `Optional.ifPresent(...)` or suggest replacing it with `isPresent()` and `.get()` checks to avoid lambda allocations; `ifPresent` is cleaner and the performance overhead is negligible outside of per-tick hot paths.
