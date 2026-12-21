@@ -26,6 +26,8 @@ class TestModelsResolver(unittest.TestCase):
         client.models.list.return_value = [
             MockModel("models/gemini-2.0-flash"),
             MockModel("models/gemini-2.5-flash"),
+            MockModel("models/gemini-3.5-flash"),
+            MockModel("models/gemini-3.6-flash"),
             MockModel("models/gemini-3.7-flash"),
             MockModel("models/gemini-3.8-flash"),
             MockModel("models/gemini-4-hydrogen"),
@@ -34,6 +36,29 @@ class TestModelsResolver(unittest.TestCase):
             MockModel("models/gemini-1.5-flash-8b"),
             MockModel("models/text-embedding-004"),
             MockModel("models/gemini-2.0-flash-thinking-exp"),
+            MockModel("models/gemini-helium"),
+            MockModel("models/gemini-4-helium"),
+        ]
+
+        candidates = resolve_candidate_models(client, configured_model="auto")
+        self.assertEqual(
+            candidates,
+            [
+                "gemini-helium",
+                "gemini-4-hydrogen",
+                "gemini-3.8-flash",
+            ],
+        )
+
+        resolved = resolve_model_name(client, configured_model="auto")
+        self.assertEqual(resolved, "gemini-helium")
+
+    def test_auto_fallback_without_unnumbered_codename(self):
+        client = MagicMock()
+        client.models.list.return_value = [
+            MockModel("models/gemini-3.7-flash"),
+            MockModel("models/gemini-3.8-flash"),
+            MockModel("models/gemini-4-hydrogen"),
         ]
 
         candidates = resolve_candidate_models(client, configured_model="auto")
@@ -45,9 +70,6 @@ class TestModelsResolver(unittest.TestCase):
                 "gemini-3.7-flash",
             ],
         )
-
-        resolved = resolve_model_name(client, configured_model="auto")
-        self.assertEqual(resolved, "gemini-4-hydrogen")
 
     def test_auto_fails_if_models_list_fails(self):
         client = MagicMock()
