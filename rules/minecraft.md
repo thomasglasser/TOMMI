@@ -6,6 +6,7 @@
 
 * **ServerLevel Nullability**: `ServerLevel#getServer()` is guaranteed to be non-null. NEVER suggest null-checking `ServerLevel#getServer()` or flag calls on it as potential `NullPointerException`s.
 * **Dedicated Server Safety**: NEVER use client-only classes (`Minecraft`, `KeyMapping`, `LocalPlayer`, GUI screens) in common code. This will crash dedicated servers.
+  * **Client-Only Nested Classes Exemption**: Do NOT flag client-only imports or class references inside a nested or inner class of a common class (e.g., `TexturePainter` inside `TextureTransformationCover`) when all client-only usage stays strictly inside that nested class, the enclosing factory method exposes a common interface or supertype and is only invoked on the client, and no outer-class fields, method signatures, or outer-class lambdas reference client-only types.
 * **Side-Safe Access**: Use client-safe utilities (such as `ClientUtils.getLocalPlayer()` or distribution executors) when referencing client objects from shared logic.
 * **ServerLevel-First Side Branching**: When a dual-sided method (e.g., unified `tick()`) handles both server and client behavior, NEVER write `if (level.isClientSide()) ... else if (level instanceof ServerLevel ...)`. ALWAYS check `if (entity.level() instanceof ServerLevel level) ... else ...` first so the client fallback needs no redundant side check or extra nesting.
 * **Server Authority**: Perform physics, state mutations, movement delta calculations, and game logic on the server, not the client.
