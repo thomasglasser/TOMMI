@@ -100,6 +100,7 @@
      - `StealEvent.Start.Pre` -> `onPreStealStart`
   * **Rule**: Never place the domain class name at the end of a method name (e.g., do NOT recommend `onPreTransformMiraculous`, `onBreakBlock`, or `onCommandsRegister`).
 * **Event Listener Deduplication**: Do NOT flag event listener method names that deduplicate repeated words between outer and inner event classes (e.g., `onItemCanBreak` for `ItemBreakEvent.CanBreak` instead of `onItemBreakCanBreak`). Omitting redundant or repeated words across the class hierarchy is acceptable.
+* **Event Listener Placement**: ALWAYS place event listener methods (`on*`) in dedicated domain `*Events` classes (`*CoreEvents`, `*ClientEvents`, `*EntityEvents`, `*ItemEvents`, `*BlockEvents`, etc.), NEVER in API registry classes, utility classes, or renderers.
 
 ## 5. APIs
 * **Level Entity Retrieval by UUID**: `ServerLevel#getEntity(UUID)` DOES exist in Minecraft. Only the base `Level` class lacks `getEntity(UUID)` (where entity lookup by UUID requires `level.getEntities().get(uuid)`). Do NOT suggest calling `level.getEntity(uuid)` on `Level` or `player.level()`. When working with a `ServerLevel`, NEVER flag `serverLevel.getEntity(uuid)` as non-existent or invalid, and do NOT suggest replacing it with global entity searches.
