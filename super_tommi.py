@@ -27,6 +27,10 @@ APPROVAL_MESSAGE = (
 )
 
 
+def is_payload(obj: object) -> bool:
+    return isinstance(obj, dict) and ("comments" in obj or "replies" in obj)
+
+
 def extract_payload(raw: str) -> dict:
     text = raw.strip()
     if not text:
@@ -34,7 +38,7 @@ def extract_payload(raw: str) -> dict:
 
     try:
         data = json.loads(text)
-        if isinstance(data, dict) and "comments" in data:
+        if is_payload(data):
             return data
     except json.JSONDecodeError:
         pass
@@ -48,7 +52,7 @@ def extract_payload(raw: str) -> dict:
             break
         try:
             obj, end = decoder.raw_decode(text, brace)
-            if isinstance(obj, dict) and "comments" in obj:
+            if is_payload(obj):
                 candidates.append(obj)
             idx = end
         except json.JSONDecodeError:
@@ -60,12 +64,18 @@ def extract_payload(raw: str) -> dict:
     return candidates[-1]
 
 
+def with_badge(body: str) -> str:
+    badge_prefix = f"{COMMENT_BADGE} "
+    if COMMENT_BADGE and not body.startswith(badge_prefix):
+        return f"{badge_prefix}{body}"
+    return body
+
+
 def prepare_comments(comments: list) -> list[dict]:
     if not isinstance(comments, list):
         raise SystemExit("Error: 'comments' must be a list.")
 
     prepared = []
-    badge_prefix = f"{COMMENT_BADGE} "
     for idx, item in enumerate(comments, start=1):
         if not isinstance(item, dict):
             raise SystemExit(f"Error: Comment #{idx} must be an object.")
@@ -78,14 +88,33 @@ def prepare_comments(comments: list) -> list[dict]:
             raise SystemExit(f"Error: Comment #{idx} is missing a valid positive integer 'line'.")
         if not isinstance(body, str) or not body.strip():
             raise SystemExit(f"Error: Comment #{idx} is missing a valid 'body'.")
-        if COMMENT_BADGE and not body.startswith(badge_prefix):
-            body = f"{badge_prefix}{body}"
         prepared.append({
             "path": path.strip(),
             "line": line,
             "severity": item.get("severity", "WARNING"),
             "is_valid_line": bool(item.get("is_valid_line", True)),
-            "body": body,
+            "body": with_badge(body.strip()),
+        })
+    return prepared
+
+
+def prepare_replies(replies: list) -> list[dict]:
+    if not isinstance(replies, list):
+        raise SystemExit("Error: 'replies' must be a list.")
+
+    prepared = []
+    for idx, item in enumerate(replies, start=1):
+        if not isinstance(item, dict):
+            raise SystemExit(f"Error: Reply #{idx} must be an object.")
+        comment_id = item.get("in_reply_to")
+        body = item.get("body", "")
+        if not isinstance(comment_id, int) or isinstance(comment_id, bool) or comment_id < 1:
+            raise SystemExit(f"Error: Reply #{idx} is missing a valid positive integer 'in_reply_to'.")
+        if not isinstance(body, str) or not body.strip():
+            raise SystemExit(f"Error: Reply #{idx} is missing a valid 'body'.")
+        prepared.append({
+            "in_reply_to": comment_id,
+            "body": with_badge(body.strip()),
         })
     return prepared
 
@@ -149,11 +178,11 @@ def main() -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-    parser = argparse.ArgumentParser(description="Post a Super TOMMI review or approval from JSON.")
+    parser = argparse.ArgumentParser(description="Post a Super TOMMI review, thread replies, or approval from JSON.")
     parser.add_argument("source", nargs="?", default="-", help="Path to JSON payload file, or '-' for stdin.")
     parser.add_argument("--repo", help="Override OWNER/REPO from payload.")
     parser.add_argument("--pr", type=int, help="Override PR number from payload.")
-    parser.add_argument("--dry-run", action="store_true", help="Print findings or approval without posting.")
+    parser.add_argument("--dry-run", action="store_true", help="Print findings, replies, or approval without posting.")
     parser.add_argument("--max-inline", type=int, default=None, help="Optional cap on inline comments.")
     args = parser.parse_args()
 
@@ -177,37 +206,70 @@ def main() -> int:
         raise SystemExit("Error: Missing valid positive 'pr_number' (set in JSON or pass --pr NUMBER).")
 
     prepared_comments = prepare_comments(payload.get("comments", []))
+    prepared_replies = prepare_replies(payload.get("replies", []))
+
+    if "approve" in payload:
+        if not isinstance(payload["approve"], bool):
+            raise SystemExit("Error: 'approve' must be a boolean.")
+        approve = payload["approve"]
+    else:
+        approve = (len(prepared_comments) == 0 and len(prepared_replies) == 0)
+
+    if approve and prepared_comments:
+        raise SystemExit("Error: Cannot set 'approve': true when 'comments' is non-empty.")
 
     if args.dry_run:
         print(f"[DRY RUN] Target: {repo_name}#{pr_number}")
         print(f"[DRY RUN] Title: {REVIEW_TITLE}")
-        if not prepared_comments:
-            print("[DRY RUN] Status: SUPER APPROVED (0 findings)\n")
-            print(APPROVAL_MESSAGE)
-            return 0
-        print(f"[DRY RUN] Summary note: {SUMMARY_NOTE}")
-        print(f"[DRY RUN] Total comments: {len(prepared_comments)}\n")
-        for idx, c in enumerate(prepared_comments, start=1):
-            placement = "inline" if c["is_valid_line"] else "summary"
-            print(f"{idx}. [{c['severity']}] {c['path']}:{c['line']} ({placement})")
-            print(c["body"])
+        print(f"[DRY RUN] Replies: {len(prepared_replies)} | New comments: {len(prepared_comments)} | Approve: {approve}\n")
+
+        for idx, r in enumerate(prepared_replies, start=1):
+            print(f"Reply {idx} -> thread root #{r['in_reply_to']}")
+            print(r["body"])
             print("-" * 60)
+
+        if prepared_comments:
+            print(f"[DRY RUN] Summary note: {SUMMARY_NOTE}\n")
+            for idx, c in enumerate(prepared_comments, start=1):
+                placement = "inline" if c["is_valid_line"] else "summary"
+                print(f"{idx}. [{c['severity']}] {c['path']}:{c['line']} ({placement})")
+                print(c["body"])
+                print("-" * 60)
+
+        if approve:
+            print("[DRY RUN] Approval message:\n")
+            print(APPROVAL_MESSAGE)
+
+        if not prepared_replies and not prepared_comments and not approve:
+            print("[DRY RUN] Nothing to post.")
         return 0
 
-    GitHubCommenter = load_commenter()
+    if not prepared_replies and not prepared_comments and not approve:
+        logging.info("Nothing to post for %s#%s.", repo_name, pr_number)
+        return 0
+
     gh = build_github_client(repo_name)
-    commenter = GitHubCommenter(
-        gh,
-        repo_name,
-        pr_number,
-        max_inline_comments=args.max_inline,
-    )
-    if not prepared_comments:
-        commenter.post_issue_comment(APPROVAL_MESSAGE)
-        logging.info("Posted Super T.O.M.M.I. approval comment to %s#%s.", repo_name, pr_number)
-        return 0
 
-    commenter.post_review_comments(prepared_comments, summary_note=SUMMARY_NOTE)
+    if prepared_replies:
+        pr = gh.get_repo(repo_name).get_pull(pr_number)
+        for r in prepared_replies:
+            pr.create_review_comment_reply(r["in_reply_to"], r["body"])
+            logging.info("Posted reply to comment #%s on %s#%s.", r["in_reply_to"], repo_name, pr_number)
+
+    if prepared_comments or approve:
+        GitHubCommenter = load_commenter()
+        commenter = GitHubCommenter(
+            gh,
+            repo_name,
+            pr_number,
+            max_inline_comments=args.max_inline,
+        )
+        if prepared_comments:
+            commenter.post_review_comments(prepared_comments, summary_note=SUMMARY_NOTE)
+        if approve:
+            commenter.post_issue_comment(APPROVAL_MESSAGE)
+            logging.info("Posted Super T.O.M.M.I. approval comment to %s#%s.", repo_name, pr_number)
+
     return 0
 
 
