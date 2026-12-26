@@ -80,6 +80,7 @@
 
 ## 4. Naming & Terminology
 * **Accurate Semantic API Naming**: In API classes, entry types, and public utility methods, ALWAYS name classes, methods, and parameters to accurately reflect the exact technical operation and underlying engine lifecycle being executed (e.g., using `discard` instead of `despawn` when invoking `Entity.discard()`, using `destroy` instead of `break` for durability exhaustion leading to terminal item destruction). NEVER use loose colloquial terms, imprecise game tropes, or misleading lifecycle terms that obscure the actual technical operation or cause domain ambiguity.
+* **Packet Payload Verb Naming**: Name custom network packet payloads using an action-oriented verb phrase (e.g., `ClientboundToolDeflectPayload`) rather than a noun form (e.g., `ClientboundToolDeflectionPayload`).
 * **Tool vs. Weapon Terminology**: Use the term "tool" for items that have utility or gameplay interactions beyond combat (e.g., axes, swords due to web clearing, or yoyos/canes/staves with non-combat utility). Reserve "weapon" strictly for items with exclusively combat uses (e.g., a mace). Do NOT flag items with non-combat utility or interaction mechanics as incorrectly using the term "tool", but avoid using "tool" for purely miscellaneous, throwable, or decorative items.
 * **Event Listener Method Naming**: Do NOT include `Event` in event listener method names. Event listener method names must follow the Java class hierarchy from left to right:
   1. **Flat Events (non-nested classes)**:
