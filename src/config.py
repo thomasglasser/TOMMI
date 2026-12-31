@@ -3,6 +3,8 @@ import os
 from dataclasses import dataclass
 from typing import Optional
 
+from src.thinking import normalize_thinking_level
+
 
 @dataclass
 class TommiConfig:
@@ -26,7 +28,7 @@ class TommiConfig:
     is_merged: bool = False
     comment_author: str = ""
     comment_author_type: str = ""
-    thinking_budget: int = 2048
+    thinking_level: str = "high"
     max_inline_comments: Optional[int] = None
     enable_secondary_validation: bool = True
     enable_tools: bool = False
@@ -133,13 +135,7 @@ class TommiConfig:
         model_name = os.environ.get("MODEL_NAME", "auto").strip()
         tommi_repo = os.environ.get("TOMMI_REPO", "thomasglasser/TOMMI").strip()
 
-        thinking_budget_str = os.environ.get("THINKING_BUDGET", "2048").strip().lower()
-        if thinking_budget_str in ("0", "off", "false", "none", "disable", "disabled"):
-            thinking_budget = 0
-        elif thinking_budget_str.isdigit():
-            thinking_budget = int(thinking_budget_str)
-        else:
-            thinking_budget = 2048
+        thinking_level = normalize_thinking_level(os.environ.get("THINKING_LEVEL"), default="high")
 
         max_inline_comments_str = os.environ.get("MAX_INLINE_COMMENTS", "").strip()
         max_inline_comments = int(max_inline_comments_str) if max_inline_comments_str.isdigit() and int(max_inline_comments_str) > 0 else None
@@ -174,7 +170,7 @@ class TommiConfig:
             is_merged=is_merged,
             comment_author=comment_author,
             comment_author_type=comment_author_type,
-            thinking_budget=thinking_budget,
+            thinking_level=thinking_level,
             max_inline_comments=max_inline_comments,
             enable_secondary_validation=enable_secondary_validation,
             enable_tools=enable_tools,
@@ -186,9 +182,9 @@ class TommiConfig:
         cls,
         gemini_api_key: Optional[str] = None,
         model_name: str = "auto",
-        thinking_budget: int = 2048,
+        thinking_level: str = "high",
         workspace_dir: Optional[str] = None,
-        tommi_repo: str = "thomasglasser/tommi",
+        tommi_repo: str = "thomasglasser/TOMMI",
         enable_secondary_validation: bool = True,
         enable_tools: bool = True,
     ) -> "TommiConfig":
@@ -229,7 +225,7 @@ class TommiConfig:
             pr_number=0,
             model_name=model_name,
             tommi_repo=tommi_repo,
-            thinking_budget=thinking_budget,
+            thinking_level=normalize_thinking_level(thinking_level, default="high"),
             event_name="local_review",
             enable_secondary_validation=enable_secondary_validation,
             enable_tools=enable_tools,

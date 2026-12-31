@@ -22,7 +22,7 @@ class TestConfig(unittest.TestCase):
         self.assertEqual(cfg.comment_body, "/tommi review")
         self.assertEqual(cfg.model_name, "auto")
         self.assertEqual(cfg.tommi_repo.lower(), "thomasglasser/tommi")
-        self.assertEqual(cfg.thinking_budget, 2048)
+        self.assertEqual(cfg.thinking_level, "high")
         self.assertIsNone(cfg.max_inline_comments)
 
     @patch.dict(os.environ, {
@@ -55,22 +55,22 @@ class TestConfig(unittest.TestCase):
         "GEMINI_API_KEY": "gemini_test456",
         "GITHUB_REPOSITORY": "thomasglasser/Mineraculous",
         "PR_NUMBER": "42",
-        "THINKING_BUDGET": "1024",
+        "THINKING_LEVEL": "medium",
     })
-    def test_custom_thinking_budget(self):
+    def test_custom_thinking_level(self):
         cfg = TommiConfig.from_env()
-        self.assertEqual(cfg.thinking_budget, 1024)
+        self.assertEqual(cfg.thinking_level, "medium")
 
     @patch.dict(os.environ, {
         "GITHUB_TOKEN": "ghp_test123",
         "GEMINI_API_KEY": "gemini_test456",
         "GITHUB_REPOSITORY": "thomasglasser/Mineraculous",
         "PR_NUMBER": "42",
-        "THINKING_BUDGET": "off",
+        "THINKING_LEVEL": "invalid-level",
     })
-    def test_disabled_thinking_budget(self):
+    def test_invalid_thinking_level_defaults_to_high(self):
         cfg = TommiConfig.from_env()
-        self.assertEqual(cfg.thinking_budget, 0)
+        self.assertEqual(cfg.thinking_level, "high")
 
     @patch.dict(os.environ, {
         "APP_ID": "123456",

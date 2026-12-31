@@ -369,7 +369,7 @@ Hope this helps! See [guidelines] {docs}."""
             self.assertIsNotNone(gen_config)
             self.assertEqual(gen_config.response_mime_type, "application/json")
             self.assertIsNotNone(getattr(gen_config, "thinking_config", None))
-            self.assertEqual(gen_config.thinking_config.thinking_budget, 2048)
+            self.assertEqual(gen_config.thinking_config.thinking_level.value, "HIGH")
 
     @patch("src.reviewer.requests.get")
     @patch("src.reviewer.time.sleep")
@@ -852,7 +852,7 @@ index 1111111..2222222 100644
             github_repository="test/repo",
             pr_number=1,
             model_name="auto",
-            thinking_budget=2048,
+            thinking_level="high",
         )
 
         with patch("src.reviewer.genai.Client") as mock_client_cls, \
@@ -870,7 +870,7 @@ index 1111111..2222222 100644
             self.assertTrue(mock_client.models.generate_content.called)
             called_config = mock_client.models.generate_content.call_args[1]["config"]
             self.assertIsNotNone(called_config.thinking_config)
-            self.assertEqual(called_config.thinking_config.thinking_budget, 2048)
+            self.assertEqual(called_config.thinking_config.thinking_level.value, "HIGH")
 
     @patch("src.reviewer.requests.get")
     def test_thinking_unsupported_fallback(self, mock_requests_get):
@@ -885,7 +885,7 @@ index 1111111..2222222 100644
             github_repository="test/repo",
             pr_number=1,
             model_name="auto",
-            thinking_budget=2048,
+            thinking_level="high",
         )
 
         with patch("src.reviewer.genai.Client") as mock_client_cls, \
@@ -2066,3 +2066,82 @@ class TestFetchPrDiffFallback(unittest.TestCase):
             self.assertGreater(multi_updates[1]["progress_ratio"], 0.0)
             self.assertEqual(multi_updates[2]["phase"], "Final Verification")
             self.assertEqual(multi_updates[2]["progress_ratio"], 0.92)
+
+    def test_verify_candidate_comments_uses_verdict_schema_and_respects_cooldowns(self):
+        import time
+        from src.reviewer import VerificationVerdictItem
+        from src.rules_loader import LoadedRules
+        from src.diff_parser import parse_unified_diff
+
+        config = TommiConfig(
+            github_token="fake",
+            gemini_api_key="fake",
+            github_repository="owner/repo",
+            pr_number=1,
+            enable_secondary_validation=True,
+        )
+        reviewer = TommiReviewer(config)
+        diff = (
+            "diff --git a/src/Touched.java b/src/Touched.java\n"
+            "@@ -1,2 +1,3 @@\n+int a = 1;\n"
+            "diff --git a/src/Untouched.java b/src/Untouched.java\n"
+            "@@ -1,2 +1,3 @@\n+int b = 2;\n"
+        )
+        parsed = parse_unified_diff(diff)
+        candidates = [{"path": "src/Touched.java", "line": 1, "severity": "WARNING", "body": "Check a"}]
+        rules = LoadedRules(base_rules={"core": "core rule", "java": "java rule"}, local_rules={})
+
+        with patch.object(reviewer, "_execute_review_generation", return_value=json.dumps([
+            {"index": 0, "keep": False, "reason": "Rejected"}
+        ])) as mock_exec:
+            verified = reviewer._verify_candidate_comments(
+                candidates,
+                rules=rules,
+                parsed_diff=parsed,
+                preferred_model="gemini-4-hydrogen",
+                candidate_models=["gemini-helium", "gemini-4-hydrogen", "gemini-3.8-flash"],
+                model_cooldowns={"gemini-helium": time.time() + 120},
+            )
+
+        self.assertEqual(verified, [])
+        mock_exec.assert_called_once()
+        # Preferred non-cooling model must be chosen over cooled-down gemini-helium
+        self.assertEqual(mock_exec.call_args.args[0], "gemini-4-hydrogen")
+        # Must use VerificationVerdictItem schema and pass rules via system_instruction
+        self.assertEqual(mock_exec.call_args.kwargs["response_schema"], list[VerificationVerdictItem])
+        self.assertIn("core rule", mock_exec.call_args.kwargs["system_instruction"])
+        # Fallback diff context must only include touched files
+        prompt_arg = mock_exec.call_args.args[1]
+        self.assertIn("src/Touched.java", prompt_arg)
+        self.assertNotIn("src/Untouched.java", prompt_arg)
+
+    @patch("src.reviewer.genai.Client")
+    def test_execute_review_generation_sets_thinking_level_and_system_instruction(self, mock_client_cls):
+        from src.reviewer import VerificationVerdictItem
+
+        mock_client = MagicMock()
+        mock_client_cls.return_value = mock_client
+        mock_resp = MagicMock()
+        mock_resp.candidates = []
+        mock_resp.text = "[]"
+        mock_client.models.generate_content.return_value = mock_resp
+
+        config = TommiConfig(
+            github_token="fake",
+            gemini_api_key="fake",
+            github_repository="owner/repo",
+            pr_number=1,
+            thinking_level="high",
+        )
+        reviewer = TommiReviewer(config)
+        reviewer._execute_review_generation(
+            "gemini-helium",
+            "audit prompt",
+            enable_tools=False,
+            system_instruction="sys rules",
+            response_schema=list[VerificationVerdictItem],
+        )
+        cfg = mock_client.models.generate_content.call_args.kwargs["config"]
+        self.assertEqual(cfg.system_instruction, "sys rules")
+        self.assertEqual(cfg.response_schema, list[VerificationVerdictItem])
+        self.assertEqual(cfg.thinking_config.thinking_level.value, "HIGH")

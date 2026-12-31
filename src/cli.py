@@ -123,10 +123,10 @@ def _add_review_arguments(p: argparse.ArgumentParser) -> None:
         help="Gemini model name override (default: 'auto', discovering fastest Helium/Hydrogen/Flash model).",
     )
     config_group.add_argument(
-        "--thinking-budget",
-        type=int,
-        default=2048,
-        help="Thinking budget token count (default: 2048, 0 to disable).",
+        "--thinking-level",
+        choices=["minimal", "low", "medium", "high"],
+        default="high",
+        help="Gemini thinking level (default: high).",
     )
     config_group.add_argument(
         "--dir", "-C",
@@ -192,7 +192,7 @@ def execute_review(args: argparse.Namespace) -> int:
     try:
         config = TommiConfig.for_local(
             model_name=args.model,
-            thinking_budget=args.thinking_budget,
+            thinking_level=args.thinking_level,
             workspace_dir=effective_root,
         )
     except Exception as e:

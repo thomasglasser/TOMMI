@@ -38,5 +38,21 @@ class TestRulesLoader(unittest.TestCase):
             idx_core = formatted.index("[CORE]")
             self.assertTrue(idx_minecraft < idx_perf < idx_java < idx_core)
 
+    def test_format_for_prompt_filters_rules_by_file_type(self):
+        rules_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "rules")
+        loaded = load_all_rules(repo_workspace_dir=rules_dir, tommi_rules_dir=rules_dir)
+
+        py_prompt = loaded.format_for_prompt(file_paths=["src/app.py"])
+        self.assertIn("[CORE]", py_prompt)
+        self.assertIn("[PERFORMANCE]", py_prompt)
+        self.assertNotIn("[JAVA]", py_prompt)
+        self.assertNotIn("[MINECRAFT]", py_prompt)
+        self.assertNotIn("[TESTING]", py_prompt)
+
+        java_test_prompt = loaded.format_for_prompt(file_paths=["src/test/java/MyTest.java"])
+        self.assertIn("[JAVA]", java_test_prompt)
+        self.assertIn("[MINECRAFT]", java_test_prompt)
+        self.assertIn("[TESTING]", java_test_prompt)
+
 if __name__ == "__main__":
     unittest.main()

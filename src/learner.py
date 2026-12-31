@@ -11,6 +11,7 @@ from src.config import TommiConfig
 from src.rules_loader import load_all_rules
 from src.models_resolver import resolve_candidate_models, resolve_model_name
 from src.reviewer import QuotaExceededException, HighDemandException, extract_retry_delay
+from src.thinking import build_thinking_config, downgrade_thinking_level
 
 logger = logging.getLogger("tommi.learner")
 
@@ -88,23 +89,26 @@ class TommiLearner:
         last_error = None
         encountered_429 = False
         encountered_503 = False
+        quota_exhausted_models: set[str] = set()
+        base_level = getattr(self.config, "thinking_level", "high")
 
         for i, model_name in enumerate(candidate_models):
-            logger.info(f"Running Gemini learning generation with model '{model_name}'...")
+            if model_name in quota_exhausted_models:
+                continue
+            logger.info(f"Running Gemini learning generation with model '{model_name}' (thinking={base_level})...")
+            current_level: Optional[str] = base_level
             max_attempts = 2
             for attempt in range(max_attempts):
+                gen_config = types.GenerateContentConfig(
+                    temperature=0.1,
+                    response_mime_type=response_mime_type,
+                    max_output_tokens=65536,
+                    automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+                )
+                thinking_cfg = build_thinking_config(current_level)
+                if thinking_cfg is not None:
+                    gen_config.thinking_config = thinking_cfg
                 try:
-                    gen_config = types.GenerateContentConfig(
-                        temperature=0.1,
-                        response_mime_type=response_mime_type,
-                        max_output_tokens=65536,
-                        automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-                    )
-                    if getattr(self.config, "thinking_budget", 0) > 0:
-                        gen_config.thinking_config = types.ThinkingConfig(
-                            thinking_budget=self.config.thinking_budget
-                        )
-
                     response = self.client.models.generate_content(
                         model=model_name,
                         contents=prompt,
@@ -115,8 +119,9 @@ class TommiLearner:
                     error_str = str(e).lower()
                     last_error = e
 
-                    if getattr(gen_config, "thinking_config", None) and ("thinking" in error_str or "unsupported" in error_str):
-                        logger.info(f"Learner model '{model_name}' does not support thinking_config. Retrying without thinking_config...")
+                    if current_level and ("thinking" in error_str or "thought" in error_str or "unsupported" in error_str):
+                        logger.info(f"Learner model '{model_name}' rejected thinking_level='{current_level}'. Retrying without thinking_config...")
+                        current_level = None
                         gen_config.thinking_config = None
                         try:
                             response = self.client.models.generate_content(
@@ -130,13 +135,21 @@ class TommiLearner:
                             error_str = str(e).lower()
                             last_error = e
 
-                    is_503 = "503" in error_str or "high demand" in error_str or "unavailable" in error_str or "overloaded" in error_str
+                    is_timeout = "504" in error_str or "deadline_exceeded" in error_str or "timeout" in error_str
+                    next_level = downgrade_thinking_level(current_level)
+                    if is_timeout and next_level and attempt < max_attempts - 1:
+                        logger.warning(f"Learner model '{model_name}' timed out at thinking_level='{current_level}'. Downgrading to '{next_level}'...")
+                        current_level = next_level
+                        continue
+
+                    is_503 = is_timeout or "503" in error_str or "high demand" in error_str or "unavailable" in error_str or "overloaded" in error_str
                     is_429 = "429" in error_str or "quota" in error_str or "exhausted" in error_str or "resourceexhausted" in error_str or "rate limit" in error_str or "too many requests" in error_str
 
                     if is_503:
                         encountered_503 = True
                     if is_429:
                         encountered_429 = True
+                        quota_exhausted_models.add(model_name)
 
                     if is_503 or is_429:
                         retry_delay = extract_retry_delay(e)

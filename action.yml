@@ -43,10 +43,15 @@ inputs:
     description: 'Repository name where central TOMMI rules are hosted'
     required: false
     default: 'thomasglasser/TOMMI'
-  thinking-budget:
-    description: 'Thinking budget in tokens for Gemini reasoning (default: 2048; set to 0 to disable)'
+  thinking-level:
+    description: 'Thinking level for Gemini reasoning (minimal, low, medium, high; default: high)'
     required: false
-    default: '2048'
+    default: 'high'
+  thinking-budget:
+    description: 'Deprecated legacy option (ignored; use thinking-level instead). Kept so existing callers do not fail validation.'
+    required: false
+    default: ''
+    deprecationMessage: 'thinking-budget is deprecated; use thinking-level instead.'
   enable-tools:
     description: 'Enable repository code tracing tools (default: false - reviews diffs directly for speed and quota efficiency)'
     required: false
@@ -93,7 +98,7 @@ runs:
         TOMMI_MERGE_API_KEY: ${{ inputs.merge-api-key }}
         MODEL_NAME: ${{ inputs.model }}
         TOMMI_REPO: ${{ inputs.tommi-repo }}
-        THINKING_BUDGET: ${{ inputs.thinking-budget }}
+        THINKING_LEVEL: ${{ inputs.thinking-level }}
         ENABLE_TOOLS: ${{ inputs.enable-tools }}
         GITHUB_REPOSITORY: ${{ github.repository }}
         PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}

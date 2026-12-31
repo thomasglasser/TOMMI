@@ -12,6 +12,7 @@ from src.rules_loader import load_all_rules
 from src.repo_tools import WorkspaceInspector
 from src.models_resolver import resolve_candidate_models
 from src.reviewer import extract_retry_delay
+from src.thinking import build_thinking_config, downgrade_thinking_level
 
 logger = logging.getLogger("tommi.chat")
 
@@ -55,48 +56,50 @@ class TommiConversationHandler:
 
         return response.text.strip() if hasattr(response, "text") and response.text else ""
 
-    def _generate_response(self, prompt: str) -> str:
+    def _generate_response(self, prompt: str, system_instruction: Optional[str] = None) -> str:
         """Generates conversational response using candidate models with graceful failover."""
         candidate_models = resolve_candidate_models(self.client, self.config.model_name)
+        base_level = getattr(self.config, "thinking_level", "high")
         for i, model_name in enumerate(candidate_models):
-            logger.info(f"Generating conversation reply with model '{model_name}'...")
-            try:
+            logger.info(f"Generating conversation reply with model '{model_name}' (thinking={base_level})...")
+            current_level: Optional[str] = base_level
+            for attempt in range(2):
                 gen_config = types.GenerateContentConfig(
                     temperature=0.3,
                     response_mime_type="text/plain",
                     max_output_tokens=4096,
                     automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
                 )
-                if getattr(self.config, "thinking_budget", 0) > 0:
-                    gen_config.thinking_config = types.ThinkingConfig(
-                        thinking_budget=self.config.thinking_budget
-                    )
+                if system_instruction:
+                    gen_config.system_instruction = system_instruction
+                thinking_cfg = build_thinking_config(current_level)
+                if thinking_cfg is not None:
+                    gen_config.thinking_config = thinking_cfg
 
-                response = self.client.models.generate_content(
-                    model=model_name,
-                    contents=prompt,
-                    config=gen_config,
-                )
-                text = self._extract_response_text(response)
-                if text:
-                    return text
-            except Exception as e:
-                error_str = str(e).lower()
-                if "thinking" in error_str or "unsupported" in error_str:
-                    logger.info(f"Model '{model_name}' does not support thinking_config. Retrying without it...")
-                    gen_config.thinking_config = None
-                    try:
-                        response = self.client.models.generate_content(
-                            model=model_name,
-                            contents=prompt,
-                            config=gen_config,
-                        )
-                        text = self._extract_response_text(response)
-                        if text:
-                            return text
-                    except Exception as retry_err:
-                        logger.warning(f"Retry without thinking failed: {retry_err}")
-                logger.warning(f"Conversation generation failed with model '{model_name}': {e}")
+                try:
+                    response = self.client.models.generate_content(
+                        model=model_name,
+                        contents=prompt,
+                        config=gen_config,
+                    )
+                    text = self._extract_response_text(response)
+                    if text:
+                        return text
+                    break
+                except Exception as e:
+                    error_str = str(e).lower()
+                    if current_level and ("thinking" in error_str or "thought" in error_str or "unsupported" in error_str):
+                        logger.info(f"Model '{model_name}' rejected thinking_level='{current_level}'. Retrying without it...")
+                        current_level = None
+                        continue
+                    is_timeout = "504" in error_str or "deadline_exceeded" in error_str or "timeout" in error_str
+                    next_level = downgrade_thinking_level(current_level)
+                    if is_timeout and next_level and attempt == 0:
+                        logger.warning(f"Model '{model_name}' timed out at thinking_level='{current_level}'. Downgrading to '{next_level}'...")
+                        current_level = next_level
+                        continue
+                    logger.warning(f"Conversation generation failed with model '{model_name}': {e}")
+                    break
 
         return (
             "🤖 **T.O.M.M.I.**: I'm currently experiencing high demand or temporary rate limits on my reasoning models. "
@@ -154,9 +157,15 @@ class TommiConversationHandler:
         # 4. Load rules
         rules = load_all_rules()
 
-        # 5. Build prompt
-        prompt = f"""You are T.O.M.M.I. (Tommy's Online Minecraft Modding Intelligence), an autonomous AI code review assistant specialized in Minecraft and NeoForge modding standards.
-A developer (@{comment_author}) has pinged you directly on GitHub to discuss a review finding, ask a question, or clarify why their code is written the way it is.
+        # 5. Separate trusted rules (system_instruction) from PR discussion context
+        rules_text = rules.format_for_prompt(file_paths=[file_path] if file_path else None)
+        system_instruction = (
+            "You are T.O.M.M.I. (Tommy's Online Minecraft Modding Intelligence), an autonomous AI code review assistant "
+            "specialized in Minecraft and NeoForge modding standards.\n\n"
+            f"### APPLICABLE REPOSITORY & MODDING RULES:\n{rules_text}"
+        )
+
+        prompt = f"""A developer (@{comment_author}) has pinged you directly on GitHub to discuss a review finding, ask a question, or clarify why their code is written the way it is.
 
 ### REVIEW THREAD CONTEXT:
 - Repository: {self.config.github_repository}
@@ -179,9 +188,6 @@ A developer (@{comment_author}) has pinged you directly on GitHub to discuss a r
 ### LATEST MESSAGE FROM @{comment_author}:
 "{cleaned_body}"
 
-### APPLICABLE REPOSITORY & MODDING RULES:
-{rules.format_for_prompt()}
-
 ### INSTRUCTIONS:
 1. Speak as T.O.M.M.I. in a helpful, collaborative, and technically precise tone.
 2. If the user is asking a question (e.g. why something was flagged or what the rule says):
@@ -197,4 +203,4 @@ A developer (@{comment_author}) has pinged you directly on GitHub to discuss a r
 5. Keep your response concise, polite, and actionable. Do NOT repeat the entire diff or dump irrelevant rules.
 """
 
-        return self._generate_response(prompt)
+        return self._generate_response(prompt, system_instruction=system_instruction)

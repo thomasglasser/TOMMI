@@ -10,10 +10,18 @@ from google.genai import types
 from pydantic import BaseModel, Field
 
 from src.config import TommiConfig
-from src.diff_parser import parse_unified_diff, ParsedDiff, filter_diff_for_review, format_annotated_diff, split_diff_into_batches
+from src.diff_parser import (
+    parse_unified_diff,
+    ParsedDiff,
+    filter_diff_for_review,
+    format_annotated_diff,
+    split_diff_into_batches,
+    extract_diff_git_path,
+)
 from src.rules_loader import load_all_rules, LoadedRules
 from src.models_resolver import resolve_candidate_models, resolve_model_name
 from src.repo_tools import WorkspaceInspector
+from src.thinking import build_thinking_config, downgrade_thinking_level
 
 logger = logging.getLogger("tommi.reviewer")
 
@@ -25,6 +33,33 @@ class ReviewCommentItem(BaseModel):
     target_code: Optional[str] = Field(default=None, description="The exact single line of code or distinctive snippet from the diff being targeted.")
     body: str = Field(description="The review comment explaining the issue and how to resolve it.")
     actionable: bool = Field(default=True, description="Set to false if while reviewing or drafting you realize there is no genuine issue or that the code is intentional/valid.")
+
+
+class VerificationVerdictItem(BaseModel):
+    index: int = Field(description="The 0-based index of the draft comment under review.")
+    keep: bool = Field(description="True if the comment is valid, rule-compliant, accurate, and actionable; False to discard.")
+    reason: str = Field(description="Concise explanation of the verdict.")
+
+
+def _filter_diff_to_files(raw_diff: str, target_files: set[str]) -> str:
+    """Returns only the unified diff chunks corresponding to `target_files`."""
+    if not raw_diff or not target_files:
+        return ""
+    chunks: List[str] = []
+    current: List[str] = []
+    include = False
+    for line in raw_diff.splitlines():
+        if line.startswith("diff --git "):
+            if current and include:
+                chunks.append("\n".join(current))
+            current = [line]
+            dest = extract_diff_git_path(line)
+            include = bool(dest and dest in target_files)
+        else:
+            current.append(line)
+    if current and include:
+        chunks.append("\n".join(current))
+    return "\n".join(chunks)
 
 
 def extract_retry_delay(error: Exception) -> Optional[float]:
@@ -381,7 +416,11 @@ class TommiReviewer:
         self,
         model_name: str,
         prompt: str,
-        enable_tools: bool = True
+        enable_tools: bool = True,
+        *,
+        system_instruction: Optional[str] = None,
+        response_schema: Any = None,
+        thinking_level: Optional[str] = None,
     ) -> str:
         """
         Executes review generation against Gemini, executing tool calls when Gemini needs
@@ -392,6 +431,8 @@ class TommiReviewer:
 
         contents = [types.Content(role="user", parts=[types.Part.from_text(text=prompt)])]
         max_tool_turns = 3
+        active_level: Optional[str] = thinking_level if thinking_level is not None else getattr(self.config, "thinking_level", "high")
+        effective_schema = response_schema if response_schema is not None else list[ReviewCommentItem]
 
         for turn in range(max_tool_turns):
             gen_config = types.GenerateContentConfig(
@@ -399,16 +440,17 @@ class TommiReviewer:
                 max_output_tokens=65536,
                 automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
             )
-            if getattr(self.config, "thinking_budget", 0) > 0:
-                gen_config.thinking_config = types.ThinkingConfig(
-                    thinking_budget=self.config.thinking_budget
-                )
+            if system_instruction:
+                gen_config.system_instruction = system_instruction
+            thinking_cfg = build_thinking_config(active_level)
+            if thinking_cfg is not None:
+                gen_config.thinking_config = thinking_cfg
 
             if tools_list:
                 gen_config.tools = tools_list
             else:
                 gen_config.response_mime_type = "application/json"
-                gen_config.response_schema = list[ReviewCommentItem]
+                gen_config.response_schema = effective_schema
 
             try:
                 response = self.client.models.generate_content(
@@ -420,7 +462,8 @@ class TommiReviewer:
                 response = None
                 err_str = str(gen_err).lower()
                 if getattr(gen_config, "thinking_config", None) and ("thinking" in err_str or "thought" in err_str):
-                    logger.info(f"Model '{model_name}' does not support thinking_config. Retrying without thinking_config...")
+                    logger.info(f"Model '{model_name}' rejected thinking_level='{active_level}'. Retrying without thinking_config...")
+                    active_level = None
                     gen_config.thinking_config = None
                     try:
                         response = self.client.models.generate_content(
@@ -516,13 +559,14 @@ class TommiReviewer:
             temperature=0.15,
             max_output_tokens=65536,
             response_mime_type="application/json",
-            response_schema=list[ReviewCommentItem],
+            response_schema=effective_schema,
             automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
         )
-        if getattr(self.config, "thinking_budget", 0) > 0:
-            final_config.thinking_config = types.ThinkingConfig(
-                thinking_budget=self.config.thinking_budget
-            )
+        if system_instruction:
+            final_config.system_instruction = system_instruction
+        final_thinking_cfg = build_thinking_config(active_level)
+        if final_thinking_cfg is not None:
+            final_config.thinking_config = final_thinking_cfg
 
         max_synthesis_attempts = 2
         final_response = None
@@ -599,6 +643,13 @@ class TommiReviewer:
     ) -> Tuple[Optional[List[Dict[str, Any]]], Optional[str], bool, bool, Optional[Exception]]:
         batch_annotated_diff = format_annotated_diff(batch_diff)
         batch_info = (b_idx + 1, total_batches) if total_batches > 1 else None
+        batch_files = list(batch_parsed_diff.files.keys()) if batch_parsed_diff and batch_parsed_diff.files else None
+        filtered_rules = rules.format_for_prompt(file_paths=batch_files)
+        review_system_instruction = (
+            "You are Thomas Glasser (@thomasglasser), an expert Minecraft/NeoForge mod developer, architect, and strict code reviewer.\n"
+            "You are reviewing a Pull Request in one of your repositories.\n\n"
+            f"### YOUR CODE STANDARDS & EXPECTATIONS:\n{filtered_rules}"
+        )
         batch_prompt = self._build_review_prompt(
             pr_title,
             pr_body,
@@ -607,6 +658,7 @@ class TommiReviewer:
             parsed_diff=batch_parsed_diff,
             enable_tools=enable_tools,
             batch_info=batch_info,
+            include_rules=False,
         )
 
         # Organize candidate models respecting active cooldowns
@@ -655,6 +707,7 @@ class TommiReviewer:
             logger.info(f"Running Gemini review with model '{model_name}'...")
             model_succeeded = False
             max_attempts = max(1, max_attempts_per_model)
+            current_level: Optional[str] = getattr(self.config, "thinking_level", "high")
 
             for attempt in range(max_attempts):
                 if deadline is not None and (deadline - time.monotonic()) < 15:
@@ -663,7 +716,14 @@ class TommiReviewer:
                 # Only use tools on attempt 0 if explicitly enabled; retry attempt always disables tools
                 use_tools = enable_tools if attempt == 0 else False
                 try:
-                    raw_json = self._execute_review_generation(model_name, batch_prompt, enable_tools=use_tools)
+                    raw_json = self._execute_review_generation(
+                        model_name,
+                        batch_prompt,
+                        enable_tools=use_tools,
+                        system_instruction=review_system_instruction,
+                        response_schema=list[ReviewCommentItem],
+                        thinking_level=current_level,
+                    )
                     batch_comments = self._parse_and_repair_json(raw_json)
                     model_succeeded = True
                     succeeded_model = model_name
@@ -695,6 +755,7 @@ class TommiReviewer:
 
                     if is_timeout:
                         model_cooldowns[model_name] = time.time() + 30
+                        next_level = downgrade_thinking_level(current_level)
                         if i < len(models_to_try) - 1:
                             logger.warning(
                                 f"Model '{model_name}' timed out (504 / deadline exceeded): {e}. "
@@ -702,10 +763,17 @@ class TommiReviewer:
                             )
                             break
                         elif attempt < max_attempts - 1 and (deadline is None or (deadline - time.monotonic()) > 95):
-                            logger.warning(
-                                f"Model '{model_name}' timed out (504 / deadline exceeded): {e}. "
-                                f"Retrying once after brief pause..."
-                            )
+                            if next_level:
+                                logger.warning(
+                                    f"Model '{model_name}' timed out at thinking_level='{current_level}'. "
+                                    f"Downgrading to '{next_level}' and retrying..."
+                                )
+                                current_level = next_level
+                            else:
+                                logger.warning(
+                                    f"Model '{model_name}' timed out (504 / deadline exceeded): {e}. "
+                                    f"Retrying once after brief pause..."
+                                )
                             time.sleep(2)
                             continue
                         else:
@@ -844,6 +912,7 @@ class TommiReviewer:
         candidate_models = resolve_candidate_models(self.client, self.config.model_name)
 
         diff_batches = split_diff_into_batches(filtered_diff, max_files_per_batch=10, max_chars_per_batch=50_000)
+        batch_parsed_list = [parse_unified_diff(b) for b in diff_batches]
         logger.info(f"Loaded rules ({len(rules.base_rules)} base modules, {len(rules.local_rules)} local files).")
         if len(diff_batches) > 1:
             logger.info(f"Diff is large ({len(parsed_diff.files)} files, {len(filtered_diff)} chars). Split into {len(diff_batches)} review batches to maintain high attention and prevent quota exhaustion.")
@@ -890,14 +959,13 @@ class TommiReviewer:
                 )
                 stopped_pass_1_on_budget = True
                 for rem_idx in range(b_idx, len(diff_batches)):
-                    rem_parsed = parse_unified_diff(diff_batches[rem_idx])
-                    self.unreviewed_files.extend(list(rem_parsed.files.keys()))
+                    self.unreviewed_files.extend(list(batch_parsed_list[rem_idx].files.keys()))
                 break
 
             if len(diff_batches) > 1:
                 logger.info(f"--- Reviewing PR diff batch {b_idx + 1}/{len(diff_batches)} ({len(batch_diff)} chars) ---")
 
-            batch_parsed_diff = parse_unified_diff(batch_diff)
+            batch_parsed_diff = batch_parsed_list[b_idx]
             elapsed_now = max(0.0, time.monotonic() - review_start)
             remaining_chars = total_chars - processed_chars
             if processed_chars > 0 and elapsed_now > 0:
@@ -989,9 +1057,7 @@ class TommiReviewer:
                         self.unreviewed_files.extend(list(f_parsed.files.keys()))
                     failed_batches.clear()
                     for rem_idx in range(b_idx + 1, len(diff_batches)):
-                        rem_diff = diff_batches[rem_idx]
-                        rem_parsed = parse_unified_diff(rem_diff)
-                        self.unreviewed_files.extend(list(rem_parsed.files.keys()))
+                        self.unreviewed_files.extend(list(batch_parsed_list[rem_idx].files.keys()))
                     break
 
             if b_idx < len(diff_batches) - 1:
@@ -1135,6 +1201,7 @@ class TommiReviewer:
             preferred_model=preferred_model,
             candidate_models=candidate_models,
             deadline=deadline,
+            model_cooldowns=model_cooldowns,
         )
         return verified_comments
 
@@ -1147,8 +1214,17 @@ class TommiReviewer:
         parsed_diff: Optional[ParsedDiff] = None,
         enable_tools: bool = False,
         batch_info: Optional[tuple[int, int]] = None,
+        include_rules: bool = True,
     ) -> str:
-        formatted_rules = rules.format_for_prompt()
+        rules_section = ""
+        if include_rules:
+            batch_files = list(parsed_diff.files.keys()) if parsed_diff and parsed_diff.files else None
+            formatted_rules = rules.format_for_prompt(file_paths=batch_files)
+            rules_section = (
+                "You are Thomas Glasser (@thomasglasser), an expert Minecraft/NeoForge mod developer, architect, and strict code reviewer.\n"
+                "You are reviewing a Pull Request in one of your repositories.\n\n"
+                f"### YOUR CODE STANDARDS & EXPECTATIONS:\n{formatted_rules}\n\n"
+            )
 
         full_files_context = []
         total_context_chars = 0
@@ -1182,14 +1258,7 @@ You have access to workspace inspection tools (`read_file`, `search_codebase`, `
 
 """
 
-        return f"""
-You are Thomas Glasser (@thomasglasser), an expert Minecraft/NeoForge mod developer, architect, and strict code reviewer.
-You are reviewing a Pull Request in one of your repositories.
-
-### YOUR CODE STANDARDS & EXPECTATIONS:
-{formatted_rules}
-
-### PULL REQUEST INFORMATION:
+        return f"""{rules_section}### PULL REQUEST INFORMATION:
 - **Title**: {pr_title}
 - **Description**: {pr_body or '(No description provided)'}{batch_header}
 
@@ -1440,6 +1509,7 @@ Evaluate every file and changed line thoroughly across the entire diff. Prioriti
         preferred_model: Optional[str] = None,
         candidate_models: Optional[List[str]] = None,
         deadline: Optional[float] = None,
+        model_cooldowns: Optional[Dict[str, float]] = None,
     ) -> List[Dict[str, Any]]:
         """
         Secondary final validation pass: The AI audits its own candidate review comments against
@@ -1471,26 +1541,32 @@ Evaluate every file and changed line thoroughly across the entire diff. Prioriti
         ]
         formatted_candidates = json.dumps(comments_for_audit, indent=2)
 
-        # Gather surrounding context for the touched files
+        # Gather surrounding context only for files that actually have candidate comments
+        touched_files = {c.get("path") for c in candidate_comments if c.get("path")}
         context_chunks = []
         if getattr(self, "inspector", None):
-            touched_files = set(c.get("path") for c in candidate_comments if c.get("path"))
-            for f in touched_files:
+            for f in sorted(touched_files):
                 lines = [c.get("line") for c in candidate_comments if c.get("path") == f and c.get("line")]
                 ctx = self.inspector.get_hunk_context(f, changed_lines=lines, padding=60)
                 if not ctx.startswith("Error:"):
                     context_chunks.append(ctx)
 
-        code_context = "\n\n".join(context_chunks) if context_chunks else (parsed_diff.raw_diff if parsed_diff else "")
-        formatted_rules = rules.format_for_prompt()
+        if context_chunks:
+            code_context = "\n\n".join(context_chunks)
+        elif parsed_diff and parsed_diff.raw_diff:
+            filtered_raw = _filter_diff_to_files(parsed_diff.raw_diff, touched_files)
+            code_context = filtered_raw if filtered_raw else parsed_diff.raw_diff
+        else:
+            code_context = ""
 
-        audit_prompt = f"""
-You are Thomas Glasser (@thomasglasser), performing a strict, rigorous final quality audit of draft code review comments before posting to the Pull Request.
+        formatted_rules = rules.format_for_prompt(file_paths=touched_files)
+        audit_system_instruction = (
+            "You are Thomas Glasser (@thomasglasser), performing a strict, rigorous final quality audit "
+            "of draft code review comments before posting to the Pull Request.\n\n"
+            f"### REPOSITORY RULES & EXPECTATIONS:\n{formatted_rules}"
+        )
 
-### REPOSITORY RULES & EXPECTATIONS:
-{formatted_rules}
-
-### CODE CONTEXT (Files with draft comments):
+        audit_prompt = f"""### CODE CONTEXT (Files with draft comments):
 {code_context}
 
 ### DRAFT COMMENTS UNDER REVIEW:
@@ -1516,15 +1592,24 @@ For each comment, output a decision object:
 Return ONLY a strict JSON array of objects, starting with '[' and ending with ']'.
 """
 
-        models_to_try = []
+        all_candidates: List[str] = []
+        if preferred_model:
+            all_candidates.append(preferred_model)
         if candidate_models:
             for m in candidate_models:
-                if m not in models_to_try:
-                    models_to_try.append(m)
-        elif preferred_model:
-            models_to_try.append(preferred_model)
-        if not models_to_try:
-            models_to_try = ["gemini-helium", "gemini-4-hydrogen", "gemini-3.8-flash"]
+                if m not in all_candidates:
+                    all_candidates.append(m)
+        if not all_candidates:
+            all_candidates = ["gemini-helium", "gemini-4-hydrogen", "gemini-3.8-flash"]
+
+        now = time.time()
+        cooldowns = model_cooldowns or {}
+        ready = [m for m in all_candidates if cooldowns.get(m, 0) <= now]
+        cooling = sorted(
+            (m for m in all_candidates if cooldowns.get(m, 0) > now),
+            key=lambda m: cooldowns[m],
+        )
+        models_to_try = ready + cooling
 
         raw_verdicts = None
         for model in models_to_try:
@@ -1533,12 +1618,20 @@ Return ONLY a strict JSON array of objects, starting with '[' and ending with ']
                 break
 
             max_attempts = 1 if (deadline is not None and (deadline - time.monotonic()) < 120) else 2
+            current_level: Optional[str] = getattr(self.config, "thinking_level", "high")
             for attempt in range(max_attempts):
                 if deadline is not None and (deadline - time.monotonic()) < 20:
                     break
 
                 try:
-                    raw_json = self._execute_review_generation(model, audit_prompt, enable_tools=False)
+                    raw_json = self._execute_review_generation(
+                        model,
+                        audit_prompt,
+                        enable_tools=False,
+                        system_instruction=audit_system_instruction,
+                        response_schema=list[VerificationVerdictItem],
+                        thinking_level=current_level,
+                    )
                     raw_verdicts = self._parse_and_repair_json(raw_json)
                     if isinstance(raw_verdicts, list):
                         break
@@ -1552,6 +1645,11 @@ Return ONLY a strict JSON array of objects, starting with '[' and ending with ']
                         or "timeout" in error_str
                     )
                     if is_timeout:
+                        next_level = downgrade_thinking_level(current_level)
+                        if model == models_to_try[-1] and next_level and attempt < max_attempts - 1:
+                            logger.warning(f"Secondary verification timed out on '{model}' at thinking_level='{current_level}'. Downgrading to '{next_level}'...")
+                            current_level = next_level
+                            continue
                         logger.warning(f"Secondary verification pass timed out with model '{model}': {e}")
                         break
 

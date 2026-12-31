@@ -2,9 +2,41 @@ import glob
 import logging
 import os
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+from typing import Dict, Iterable, List, Optional
 
 logger = logging.getLogger("tommi.rules")
+
+_JVM_EXTENSIONS = (".java", ".kt", ".kts", ".scala", ".groovy")
+
+
+def _select_base_rule_keys(base_rules: Dict[str, str], file_paths: Optional[Iterable[str]] = None) -> List[str]:
+    """Selects relevant base rule modules for the reviewed file paths in priority order."""
+    rule_priority = ["minecraft", "performance", "java", "core", "testing"]
+    sorted_keys = sorted(
+        base_rules.keys(),
+        key=lambda k: (rule_priority.index(k) if k in rule_priority else 99, k)
+    )
+    if file_paths is None:
+        return sorted_keys
+
+    paths = [p.replace("\\", "/").lower() for p in file_paths if p]
+    if not paths:
+        return sorted_keys
+
+    has_jvm = any(p.endswith(_JVM_EXTENSIONS) for p in paths)
+    has_tests = any(
+        "/test/" in f"/{p}" or "/tests/" in f"/{p}" or p.endswith("test.java") or p.endswith("tests.java") or "/test_" in f"/{p}"
+        for p in paths
+    )
+
+    selected = []
+    for key in sorted_keys:
+        if key in ("java", "minecraft") and not has_jvm:
+            continue
+        if key == "testing" and not has_tests:
+            continue
+        selected.append(key)
+    return selected
 
 
 @dataclass
@@ -12,15 +44,11 @@ class LoadedRules:
     base_rules: Dict[str, str] = field(default_factory=dict)
     local_rules: Dict[str, str] = field(default_factory=dict)
 
-    def format_for_prompt(self) -> str:
+    def format_for_prompt(self, file_paths: Optional[Iterable[str]] = None) -> str:
         sections = []
 
-        # 1. Base Rules from TOMMI in priority order
-        rule_priority = ["minecraft", "performance", "java", "core"]
-        sorted_base_keys = sorted(
-            self.base_rules.keys(),
-            key=lambda k: (rule_priority.index(k) if k in rule_priority else 99, k)
-        )
+        # 1. Base Rules from TOMMI in priority order (filtered by file type when provided)
+        sorted_base_keys = _select_base_rule_keys(self.base_rules, file_paths=file_paths)
 
         sections.append("### GLOBAL STYLE & ARCHITECTURE RULES:")
         for rule_name in sorted_base_keys:

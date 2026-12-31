@@ -283,10 +283,12 @@ def main():
                         f"> Due to temporary AI API rate limits / high demand, the following {len(unreviewed)} file(s) could not be reviewed: "
                         f"{file_list_str}. You can re-run `/tommi review` once API quota refreshes."
                     )
+                    commenter.clear_progress()
                     commenter.add_reaction("rocket")
                     commenter.post_issue_comment(partial_msg)
                 else:
                     logger.info("No style violations or issues found.")
+                    commenter.clear_progress()
                     commenter.add_reaction("rocket")
                     commenter.post_issue_comment("✅ **T.O.M.M.I. Review**: Looks good! No rule violations or obvious bugs detected.")
             else:
